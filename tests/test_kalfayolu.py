@@ -1,4 +1,4 @@
-import ast, json, sys, time
+import ast, json, subprocess, sys, time
 from pathlib import Path
 
 import pytest
@@ -340,6 +340,41 @@ def test_sandbox_still_runs_ordinary_code():
             b'    return [d.day, str(Decimal(n) / 4), op.join("a", "b"), P(n).x, Counter("aab")["a"]]\n')
     assert oracle.unusable(code, "f") is None
     assert oracle.run(code, "f", ["(1,)"])[0][:2] == ["ok", "[2, '0.25', 'a/b', 1, 2]"]
+
+
+def test_os_sandbox_blocks_even_plain_python(tmp_path):
+    """The kernel-level layer alone, with no audit hook or static check in front of it."""
+    from kalfayolu import oracle
+    kind = oracle.sandbox()
+    if kind is None:
+        pytest.skip("no OS sandbox on this machine")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("secret")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.py").write_text(
+        "import os, socket\nout = []\n"
+        f"for f in (lambda: open({str(secret)!r}).read(), lambda: open({str(tmp_path / 'w')!r}, 'w').write('x'),\n"
+        "          lambda: socket.create_connection(('1.1.1.1', 53), timeout=2)):\n"
+        "    try:\n        f(); out.append('ALLOWED')\n    except OSError:\n        out.append('blocked')\n"
+        "print(out)\n")
+    argv = oracle._wrap([oracle.python(), "-s", "-B", str(work / "a.py")], work, kind)
+    p = subprocess.run(argv, capture_output=True, text=True, env=oracle._env(), timeout=60)
+    assert p.stdout.strip() == "['blocked', 'blocked', 'blocked']", p.stdout + p.stderr
+    assert not (tmp_path / "w").exists()
+
+
+def test_sandbox_modes(monkeypatch):
+    from kalfayolu import oracle
+    monkeypatch.setenv("KALFAYOLU_SANDBOX", "off")
+    assert oracle.sandbox() is None
+    monkeypatch.setenv("KALFAYOLU_SANDBOX", "required")
+    monkeypatch.setattr(oracle, "_probe", lambda kind, py: False)
+    with pytest.raises(oracle.OracleError, match="sandbox"):
+        oracle.run(b"def f(n: int):\n    return n\n", "f", ["(1,)"])
+    monkeypatch.setenv("KALFAYOLU_SANDBOX", "auto")
+    assert oracle.sandbox() is None
+    assert oracle.run(b"def f(n: int):\n    return n\n", "f", ["(1,)"]) == [["ok", "1", "(1,)"]]
 
 
 def test_output_of_ai_code_cannot_fake_results():

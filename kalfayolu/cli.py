@@ -334,6 +334,8 @@ def cmd_report(db, a):
           + t("control ", "kontrol ") + f"{c['solved']}/{c['n']}"
           + ("" if min(p["n"], c["n"]) >= 10 else t("  (needs at least 10 in each group to mean anything)",
                                                         "  (yorum için iki grupta da en az 10 gerekli)")))
+    print(t("\nOS sandbox for AI code: ", "\nAI kodu için işletim sistemi sandbox'ı: ")
+          + (r["sandbox"] or t("none (see README: Security)", "yok (README: Security)")))
     if r["unchecked"]:
         print(t("\nFunctions I can't grade:\n  ", "\nPuanlayamadığım fonksiyonlar:\n  ") + "\n  ".join(r["unchecked"]))
 

@@ -354,8 +354,16 @@ def report(db):
             "probe": {"practiced": {"n": probe[0][0], "solved": probe[0][1]},
                       "control": {"n": probe[1][0], "solved": probe[1][1]}},
             "functions": {"total": units[0], "control": units[1], "started": units[2]},
+            "sandbox": _sandbox_name(),
             "unchecked": [f"{r['origin']}::{r['func']} ({r['unchecked']})" for r in db.execute(
                 "SELECT origin,func,unchecked FROM units WHERE unchecked IS NOT NULL ORDER BY origin")]}
+
+
+def _sandbox_name():
+    try:
+        return oracle.sandbox()
+    except oracle.OracleError:
+        return None
 
 
 def counts(db):

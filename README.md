@@ -103,7 +103,7 @@ Only definitions are executed: top-level calls and `if __name__ == "__main__":` 
 
 Code written by an AI is treated as untrusted: an agent can be steered by a prompt injection into capturing
 something harmful, and that code runs later, outside the agent's own permission system. So it is locked down
-in layers:
+in four layers:
 
 1. **Static check before anything runs.** Only pure standard-library modules may be imported (`math`, `re`,
    `json`, `datetime`, `decimal`, `dataclasses`, `collections`, `os.path`...). Reflection is refused: `getattr`,
@@ -112,7 +112,20 @@ in layers:
 2. **A locked-down process.** Each run is a fresh Python process with a [runtime audit hook](https://peps.python.org/pep-0578/)
    that refuses file writes, reading files outside Python's own library, network, subprocesses and other
    side effects, even if something slipped past the static check.
-3. **No secrets to read.** The process gets an empty environment (no tokens, keys or `HOME`), a temporary
+3. **An operating-system sandbox.** The kernel enforces this layer, so it holds even if both Python-level
+   checks were bypassed. On macOS, `sandbox-exec` denies network, running other programs, writing files and
+   reading your home folder, `/private/var`, `/private/etc` and other private places; only Python and the
+   temporary work folder can be read. On Linux, [bubblewrap](https://github.com/containers/bubblewrap)
+   (`apt install bubblewrap`) runs the code with no network and an almost empty filesystem: just Python, the
+   system libraries and the work folder, read-only. Your home folder, `/root` and `/etc` simply don't exist
+   inside it. Bubblewrap can't forbid starting another program, but such a program stays in the same empty
+   box, and the audit hook and process limits already refuse it.
+
+   Before first use the sandbox tests itself (Python must start, and a file outside the work folder must be
+   unreadable). `kalfayolu report` shows which one is active. `KALFAYOLU_SANDBOX=auto` (default) uses one when
+   it works and falls back to the other layers otherwise; `required` refuses to run AI code without one;
+   `off` turns it off. Windows has no OS sandbox here yet.
+4. **No secrets to read.** The process gets an empty environment (no tokens, keys or `HOME`), a temporary
    working folder, a time limit per call and per run, and on Unix resource limits (CPU, no file writes, no new
    processes, memory where the OS supports it). The code's own output is discarded, so it can't fake a result.
 

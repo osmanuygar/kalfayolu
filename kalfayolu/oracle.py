@@ -7,12 +7,14 @@ main() or an `if __name__ == "__main__":` block are skipped.
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import itertools
 import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -334,6 +336,128 @@ def _literal(node):
 
 # ---------- running ----------
 
+# ---------- operating-system sandbox ----------
+#
+# The last and strongest layer: the kernel enforces it, so it holds even if Python's own checks are bypassed.
+# macOS: sandbox-exec (Seatbelt). Linux: bubblewrap (namespaces). KALFAYOLU_SANDBOX=auto (default) uses one
+# when it is available, required refuses to run code without one, off skips it.
+
+# Where secrets live on macOS. Reading data from here is denied; Python and the work folder are re-allowed.
+MAC_PRIVATE = ["/Users", "/private/var", "/private/etc", "/private/tmp", "/Volumes", "/Library/Keychains",
+               "/Library/Application Support", "/opt/homebrew/etc", "/usr/local/etc", "/root", "/home"]
+MAC_PUBLIC = ["/private/var/db/timezone", "/private/var/db/dyld", "/private/etc/localtime"]
+# What a Linux sandbox can see, read-only. Nothing else exists inside it (no /home, no /root, no /etc secrets).
+LINUX_RO = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc/ld.so.cache",
+            "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/alternatives", "/usr/share/zoneinfo"]
+
+
+def sandbox_mode() -> str:
+    mode = os.environ.get("KALFAYOLU_SANDBOX", "auto").lower()
+    return mode if mode in ("auto", "required", "off") else "auto"
+
+
+@functools.lru_cache(maxsize=None)
+def _prefixes(py: str) -> tuple[str, ...]:
+    """Folders Python needs: its install, the virtualenv and their real paths."""
+    found = {str(Path(py).parent.parent), str(Path(os.path.realpath(py)).parent.parent)}
+    try:
+        p = subprocess.run([py, "-I", "-c", "import sys, json; print(json.dumps([sys.prefix, sys.base_prefix, "
+                            "sys.exec_prefix, sys.base_exec_prefix]))"], capture_output=True, text=True,
+                           timeout=20, env=_env(), stdin=subprocess.DEVNULL)
+        found.update(json.loads(p.stdout))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    out = set()
+    for f in found:
+        if f and f != "/":
+            out.update({f, os.path.realpath(f)})
+    return tuple(sorted(x for x in out if x not in ("/", "/usr", "/usr/local", "/opt/homebrew")))
+
+
+def _sbpl(path: str) -> str:
+    return json.dumps(path)  # a quoted string with \ and \" escaped, which SBPL accepts
+
+
+def _mac_profile(py: str, work: Path) -> str:
+    pre = _prefixes(py)
+    execs = [f"(literal {_sbpl(py)})", f"(literal {_sbpl(os.path.realpath(py))})"]
+    execs += [f"(subpath {_sbpl(x)})" for x in pre]
+    home = os.path.realpath(os.path.expanduser("~"))
+    private = MAC_PRIVATE + ([home] if home not in ("/", "") else [])
+    allow = list(pre) + [os.path.realpath(work)]
+    return "\n".join([
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        "(deny process-fork)",
+        "(deny process-exec)",
+        "(allow process-exec " + " ".join(execs) + ")",
+        "(deny file-write*)",
+        '(allow file-write-data (literal "/dev/null"))',
+        "(deny file-read-data " + " ".join(f"(subpath {_sbpl(x)})" for x in private) + ")",
+        "(allow file-read-data " + " ".join(f"(subpath {_sbpl(x)})" for x in allow)
+        + " " + " ".join(f"(subpath {_sbpl(x)})" for x in MAC_PUBLIC) + ")",
+        "(deny mach-lookup)", "(deny mach-register)", "(deny ipc-posix*)", "(deny appleevent-send)",
+        "(deny iokit-open)", "(deny user-preference-write)", "(deny system-privilege)",
+    ])
+
+
+def _linux_args(py: str, work: Path) -> list[str]:
+    args = ["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    for path in LINUX_RO + list(_prefixes(py)):
+        if os.path.islink(path) and path.count("/") == 1:  # /lib -> usr/lib on merged-/usr systems
+            args += ["--symlink", os.readlink(path), path]
+        else:
+            args += ["--ro-bind-try", path, path]
+    w = os.path.realpath(work)
+    # Make the whole box read-only, including the scratch /tmp bubblewrap creates for mount points.
+    return args + ["--ro-bind", w, w, "--remount-ro", "/tmp", "--remount-ro", "/", "--chdir", w]
+
+
+def _wrap(argv: list[str], work: Path, kind: str) -> list[str]:
+    if kind == "sandbox-exec":
+        return ["/usr/bin/sandbox-exec", "-p", _mac_profile(argv[0], work)] + argv
+    if kind == "bwrap":
+        return [shutil.which("bwrap") or "bwrap"] + _linux_args(argv[0], work) + argv
+    return argv
+
+
+@functools.lru_cache(maxsize=None)
+def _probe(kind: str, py: str) -> bool:
+    """The sandbox must start Python and must stop it reading a private file."""
+    with tempfile.TemporaryDirectory(prefix="kalfayolu-") as tmp, \
+            tempfile.TemporaryDirectory(prefix="kalfayolu-secret-") as other:
+        work, secret = Path(tmp), Path(other) / "secret.txt"
+        secret.write_text("secret", "utf-8")
+        (work / "probe.py").write_text(
+            "try:\n    open(%r).read()\n    print('leak')\nexcept OSError:\n    print('ok')\n" % str(secret), "utf-8")
+        try:
+            p = subprocess.run(_wrap([py, "-s", "-B", str(work / "probe.py")], work, kind), capture_output=True,
+                               text=True, timeout=30, env=_env(), stdin=subprocess.DEVNULL, cwd=work)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return p.returncode == 0 and p.stdout.strip() == "ok"
+
+
+def sandbox() -> str | None:
+    """The OS sandbox that will be used: "sandbox-exec", "bwrap" or None."""
+    if sandbox_mode() == "off":
+        return None
+    kind = None
+    if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+        kind = "sandbox-exec"
+    elif sys.platform.startswith("linux") and shutil.which("bwrap"):
+        kind = "bwrap"
+    if kind and _probe(kind, python()):
+        return kind
+    if sandbox_mode() == "required":
+        raise OracleError(t("no working OS sandbox (install bubblewrap on Linux, or set KALFAYOLU_SANDBOX=auto)",
+                            "çalışan bir işletim sistemi sandbox'ı yok (Linux'ta bubblewrap kur ya da "
+                            "KALFAYOLU_SANDBOX=auto yap)"))
+    return None
+
+
 def _env() -> dict:
     """An empty environment: AI code must not see your tokens or keys."""
     env = {"PYTHONHASHSEED": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
@@ -355,8 +479,9 @@ def run(raw: bytes, func: str, inputs: list[str]) -> list:
         (d / "inputs.json").write_text(json.dumps(inputs), "utf-8")
         (d / "allowed.json").write_text(json.dumps(sorted(ALLOWED_IMPORTS | RUNTIME_EXTRA)), "utf-8")
         try:
-            p = subprocess.run([python(), "-s", "-B", str(d / "harness.py"), str(d / "target.py"), func,
-                                str(d / "inputs.json"), str(d / "allowed.json")],
+            argv = [python(), "-s", "-B", str(d / "harness.py"), str(d / "target.py"), func,
+                    str(d / "inputs.json"), str(d / "allowed.json")]
+            p = subprocess.run(_wrap(argv, d, sandbox()),
                                cwd=d, env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=RUN_TIMEOUT)
         except subprocess.TimeoutExpired:
