@@ -1,5 +1,7 @@
 # Kalfa Yolu
 
+**English** · [Türkçe](README.tr.md)
+
 **Short, AI-free practice generated from the code your AI wrote. Works with any LLM, no git or test suite needed.**
 
 > **İsim nereden geliyor?** Zanaatta *kalfa*, çıraklığı geride bırakmış ama henüz usta olmamış kişidir;
