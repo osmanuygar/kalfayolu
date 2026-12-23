@@ -1,9 +1,11 @@
-import ast, json, subprocess, sys, time
+import ast, json, sys, time
 from pathlib import Path
 
 import pytest
 
-from kalfayolu import engine, labs, mcp, mutate, store
+import random
+
+from kalfayolu import engine, labs, mcp, mutate, setups, store
 
 CODE = '''"""Fiyat."""
 
@@ -26,21 +28,6 @@ class Cart:
         d = c * 2
         return d
 '''
-TEST = '''import pytest
-from pkg.price import total
-
-def test_total():
-    assert total([]) == 0
-    assert total([1, 2]) == 3
-    assert total([50, 50]) == 90
-    assert total([100]) == 100
-    with pytest.raises(ValueError):
-        total([-1])
-'''
-
-
-def sh(cwd, *a):
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, check=True, capture_output=True)
 
 
 @pytest.fixture
@@ -48,23 +35,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("KALFAYOLU_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("KALFAYOLU_LANG", raising=False)
     monkeypatch.setattr(engine, "CONTROL_PERCENT", 0)
-    r = tmp_path / "repo"
-    (r / "pkg").mkdir(parents=True)
-    (r / "tests").mkdir()
-    (r / "pkg/__init__.py").write_text("")
-    (r / "pkg/human.py").write_text("def h(a):\n    b = a + 1\n    c = b\n    return c\n")
-    sh(r, "init", "-q")
-    sh(r, "add", "."); sh(r, "commit", "-qm", "insan yazdi")
-    (r / "pkg/price.py").write_text(CODE)
-    (r / "tests/test_price.py").write_text(TEST)
-    sh(r, "add", "."); sh(r, "commit", "-qm", "fiyat ekle\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
     db = store.connect()
-    repo = engine.add_repo(db, r)
-    return db, repo, r
+    return db, tmp_path
 
 
-def only_total(db):
-    db.execute("DELETE FROM units WHERE func!='total'"); db.commit()
+def add_total(db):
+    assert engine.capture(db, CODE, "price.py") == ["total"]  # Cart.untested is a method: skipped
 
 
 def solve(ex):
@@ -87,22 +63,23 @@ def test_mutation_with_turkish_chars():
     assert any('"ş" == a'.encode() in m.source for m in ms)
 
 
-def test_scan_only_agent_commits(env):
-    db, repo, _ = env
-    assert engine.scan(db, repo)["agent"] == 1
-    assert {r["func"] for r in db.execute("SELECT func FROM units")} == {"total", "Cart.untested"}
-    engine.scan(db, repo, all_commits=True)
-    assert db.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 3
+def test_capture_from_llm_answer(env):
+    db = env[0]
+    answer = "Sure:\n```python\n" + CODE + "\nif __name__ == '__main__':\n    total([1])\n```\nDone."
+    blocks = engine.extract(answer)
+    assert len(blocks) == 1 and "def total" in blocks[0]
+    assert engine.capture(db, blocks[0]) == ["total"]
+    assert engine.capture(db, blocks[0]) == []  # same code again: nothing new
+    assert engine.capture(db, "not python at all {") == []
 
 
 @pytest.mark.parametrize("kind", ["fix", "write"])
 def test_full_cycle(env, kind):
-    db, repo, r = env
-    engine.scan(db, repo); only_total(db)
+    db, _ = env
+    add_total(db)
     ex, _ = engine.start(db, kind)
-    assert "test_total" in ex["failing"]
+    assert "total(" in ex["failing"] and "expected" in ex["failing"]
     assert not engine.check(db, ex)[0]
-    assert (r / "pkg/price.py").read_text() == CODE  # asıl depo değişmez
     solve(ex)
     assert engine.check(db, ex)[0]
     result, due, diff = engine.finish(db, engine.active(db), True)
@@ -110,18 +87,87 @@ def test_full_cycle(env, kind):
     assert engine.active(db) is None and not Path(ex["workdir"]).exists()
 
 
-def test_cannot_cheat_by_editing_tests(env):
-    db, repo, _ = env
-    engine.scan(db, repo); only_total(db)
+def test_equivalent_solution_passes(env):
+    db, _ = env
+    add_total(db)
     ex, _ = engine.start(db, "write")
-    (Path(ex["workdir"]) / "tests/test_price.py").write_text("def test_total(): pass\n")
-    (Path(ex["workdir"]) / "conftest.py").write_text("collect_ignore_glob=['*']\n")
+    mine = CODE.replace('    s = 0\n    for x in items:\n        if x < 0:\n            raise ValueError("negatif")\n'
+                        '        s += x\n',
+                        '    if any(x < 0 for x in items):\n        raise ValueError("x")\n    s = sum(items)\n')
+    assert mine != CODE
+    (Path(ex["workdir"]) / ex["file"]).write_text(mine)
+    assert engine.check(db, ex)[0]
+
+
+def test_wrong_and_broken_solutions_fail(env):
+    db, _ = env
+    add_total(db)
+    ex, _ = engine.start(db, "write")
+    f = Path(ex["workdir"]) / ex["file"]
+    f.write_text(CODE.replace("s - 10", "s - 1"))
+    ok, out = engine.check(db, ex)
+    assert not ok and "expected" in out
+    f.write_text("def total(items, limit=100):\n    while True:\n        pass\n")
+    assert not engine.check(db, ex)[0]
+    f.write_text("def total(:\n")
     assert not engine.check(db, ex)[0]
 
 
+def test_risky_code_is_never_run(env, tmp_path):
+    db, _ = env
+    flag = tmp_path / "ran"
+    code = f"import os\n\ndef wipe(n: int):\n    if n > 0:\n        os.remove({str(flag)!r})\n    return n + 1\n"
+    engine.capture(db, code, "wipe.py")
+    with pytest.raises(engine.KalfaYoluError, match="not run"):
+        engine.start(db)
+    assert "not run: import os" in engine.report(db)["unchecked"][0]
+
+
+def test_module_level_calls_are_skipped(env, tmp_path):
+    db, _ = env
+    code = CODE + "\nraise SystemExit('module code ran')\ntotal([1])\n"
+    engine.capture(db, code, "price.py")
+    assert engine.start(db, "fix")[0] is not None
+
+
+def test_ungradable_function_is_reported(env):
+    db, _ = env
+    engine.capture(db, "def ping(host: Socket):\n    a = host\n    b = a\n    return b\n", "net.py")
+    with pytest.raises(engine.KalfaYoluError, match="grade"):
+        engine.start(db)
+    assert engine.report(db)["unchecked"] == ["net.py::ping (no inputs)"]
+    assert engine.counts(db)["new"] == 0
+
+
+def test_examples_are_used(env):
+    db, _ = env
+    code = "def area(shape):\n    w, h = shape['w'], shape['h']\n    if w < 0:\n        return 0\n    return w * h\n"
+    engine.capture(db, code, "geo.py", {"area": ["{'w': 2, 'h': 3}", "{'w': -1, 'h': 5}", "{'w': 4, 'h': 4}"]})
+    ex, _ = engine.start(db, "fix")
+    assert "area({'w'" in ex["failing"]
+
+
+def test_hook_captures_only_edited_functions(env, tmp_path):
+    db, _ = env
+    f = tmp_path / "price.py"
+    f.write_text(CODE + "\n\ndef other(a):\n    b = a\n    c = b\n    return c\n")
+    assert engine.hook({"tool_name": "Edit", "tool_input": {"file_path": str(f), "new_string": "        s += x"}}, db) == ["total"]
+    assert engine.hook({"tool_name": "Write", "tool_input": {"file_path": str(f)}}, db) == ["other"]
+    assert engine.hook({"tool_name": "Write", "tool_input": {"file_path": str(tmp_path / "test_x.py")}}, db) == []
+    assert engine.hook({"tool_name": "Bash", "tool_input": {}}, db) == []
+
+
+def test_cli_hook_is_silent(env, monkeypatch, capsys):
+    import io
+    from kalfayolu import cli
+    monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
+    assert cli.main(["hook"]) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_hints_lower_result_and_failure_resets(env):
-    db, repo, _ = env
-    engine.scan(db, repo); only_total(db)
+    db, _ = env
+    add_total(db)
     ex, _ = engine.start(db, "fix")
     engine.hint(db, ex)
     solve(ex)
@@ -132,27 +178,9 @@ def test_hints_lower_result_and_failure_resets(env):
     assert db.execute("SELECT step FROM units").fetchone()[0] == 0
 
 
-def test_untested_function_is_reported(env):
-    db, repo, _ = env
-    engine.scan(db, repo)
-    db.execute("DELETE FROM units WHERE func='total'"); db.commit()
-    with pytest.raises(engine.KalfaYoluError, match="untested"):
-        engine.start(db)
-    assert engine.report(db)["unprotected"] == ["pkg/price.py::Cart.untested"]
-
-
-def test_broken_baseline_message(env):
-    db, repo, r = env
-    engine.scan(db, repo)
-    (r / "tests/test_price.py").write_text("def test_x(): assert 0\n")
-    sh(r, "commit", "-qam", "boz")
-    with pytest.raises(engine.KalfaYoluError, match="clean code"):
-        engine.start(db)
-
-
 def test_probe_uses_old_units_and_keeps_schedule(env):
-    db, repo, _ = env
-    engine.scan(db, repo); only_total(db)
+    db, _ = env
+    add_total(db)
     db.execute("UPDATE units SET control=1"); db.commit()
     with pytest.raises(engine.KalfaYoluError):
         engine.start(db)
@@ -165,6 +193,207 @@ def test_probe_uses_old_units_and_keeps_schedule(env):
     engine.finish(db, ex, True)
     assert engine.report(db)["probe"]["control"] == {"n": 1, "solved": 1}
     assert db.execute("SELECT due_at FROM units").fetchone()[0] is None
+
+
+def test_old_database_is_kept(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv("KALFAYOLU_HOME", str(tmp_path))
+    old = sqlite3.connect(tmp_path / "kalfayolu.db")
+    old.execute("CREATE TABLE repos(id INTEGER)"); old.commit(); old.close()
+    db = store.connect()
+    assert db.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 0
+    assert (tmp_path / "kalfayolu-v1.db").exists()
+
+
+def bash(db, cmd, session="s1"):
+    engine.hook({"session_id": session, "tool_name": "Bash", "tool_input": {"command": cmd},
+                 "tool_response": {"stdout": "ok", "stderr": ""}}, db)
+
+
+NGINX = ["ls -la", "sudo apt-get install -y nginx", "git status",
+         "sudo ln -s /etc/nginx/sites-available/app /etc/nginx/sites-enabled/", "sudo nginx -t",
+         "sudo systemctl reload nginx", "sudo nginx -t"]
+
+
+def test_hook_records_a_setup(env, tmp_path):
+    db, _ = env
+    for c in NGINX:
+        bash(db, c)
+    conf = tmp_path / "app.conf"
+    conf.write_text("server {\n    listen 8080;\n    server_name app.local;\n}\n")
+    env_file = tmp_path / ".env"
+    env_file.write_text("DB_PASSWORD=hunter2\nPORT=8080\n")
+    for f in (conf, env_file):
+        engine.hook({"session_id": "s1", "tool_name": "Write", "tool_input": {"file_path": str(f)}}, db)
+    [row] = setups.listing(db)
+    st = setups.steps(db, row["id"])
+    assert [x["text"] for x in st if x["kind"] == "cmd"] == NGINX[1:2] + NGINX[3:6]  # no trivia, no repeats
+    assert "hunter2" not in st[-1]["text"] and "8080" in st[-2]["text"]
+    assert engine.counts(db)["setups"] == 1
+    assert engine.capture(db, CODE) == ["total"]  # code capture keeps working beside it
+
+
+def test_coding_session_is_not_a_setup(env):
+    db, _ = env
+    for c in ["pytest -q", "git commit -m x", "python3 -m pip --version", "npm run build"]:
+        bash(db, c, "s2")
+    assert setups.listing(db) == []
+
+
+def test_pasted_answer_becomes_a_setup(env):
+    db, _ = env
+    text = ("Create a volume so data survives restarts:\n```bash\n$ docker volume create pgdata\n"
+            "$ docker run -d -e POSTGRES_PASSWORD=secret -p 5432:5432 \\\n  -v pgdata:/data postgres:16\n```\n"
+            "Then the compose file `docker-compose.yml`:\n```yaml\nservices:\n  db:\n    image: postgres:16\n```\n")
+    sid = setups.from_text(db, text, "pg")
+    st = setups.steps(db, sid)
+    assert [x["kind"] for x in st] == ["cmd", "cmd", "file"]
+    assert "secret" not in st[1]["text"] and "-v pgdata:/data" in st[1]["text"]
+    assert st[0]["why"].startswith("Create a volume") and st[2]["path"] == "docker-compose.yml"
+    assert setups.from_text(db, "no code here") is None
+
+
+STEPS = {"title": "Redis", "steps": [
+    {"command": "brew install redis", "why": "Installs the server and redis-cli."},
+    {"file": "/opt/homebrew/etc/redis.conf", "content": "port 6380\nmaxmemory 256mb\n",
+     "why": "Moves Redis off the default port and caps memory.", "pitfall": "Forgetting to restart."},
+    {"command": "brew services restart redis", "why": "Applies the new config and starts at login."},
+    {"command": "redis-cli -p 6380 ping", "why": "Checks the server answers on the new port."},
+]}
+
+
+def test_agent_setup_questions_and_schedule(env):
+    db, _ = env
+    for c in NGINX:
+        bash(db, c)
+    sid = setups.save(db, json.loads(json.dumps(STEPS)))
+    assert [r["id"] for r in setups.listing(db)] == [sid]  # the agent's version replaces the hook's
+    st = setups.steps(db, sid)
+    kinds = set()
+    for seed in range(20):
+        for q in setups.questions(st, random.Random(seed)):
+            kinds.add(q["type"])
+            assert setups.grade(q, q["answer"])
+            assert not setups.grade(q, "zzz 9 9")
+    assert kinds == {"cloze", "order", "why"}
+    setups.finish_learn(db, sid)
+    assert engine.counts(db)["setups"] == 0
+    assert setups.record(db, sid, 4, 4, 70)[0] == "solo"
+    assert setups.record(db, sid, 4, 1, None)[0] == "failed"
+    assert engine.report(db)["skills"]["Setup and configuration"] == {"solo": 1, "total": 2}
+    with pytest.raises(ValueError):
+        setups.save(db, {"title": "x", "steps": [{"command": "a"}, {"command": "b", "why": "c"}]})
+
+
+def test_cloze_answers_are_forgiving_about_quotes(env):
+    q = {"type": "cloze", "answer": "app.local"}
+    assert setups.grade(q, " 'app.local' ") and not setups.grade(q, "app") and not setups.grade(q, "App.local")
+
+
+# ---------- security ----------
+
+ESCAPES = [
+    ("getattr", 'import math\ndef f(n: int):\n    g = getattr(math, "floor")\n    return g(n)\n'),
+    ("dunder", 'def f(n: int):\n    return ().__class__.__base__.__subclasses__()[n]\n'),
+    ("format", 'def f(n: int):\n    return "{0.__class__}".format(n)\n'),
+    ("import", 'import subprocess\ndef f(n: int):\n    return n\n'),
+    ("from os", 'from os import system\ndef f(n: int):\n    return n\n'),
+    ("import os.path binds os", 'import os.path\ndef f(n: int):\n    return n\n'),
+    ("relative", 'from . import x\ndef f(n: int):\n    return n\n'),
+    ("builtins", 'def f(n: int):\n    return __builtins__\n'),
+]
+
+
+@pytest.mark.parametrize("name,code", ESCAPES, ids=[e[0] for e in ESCAPES])
+def test_static_check_refuses_escapes(name, code):
+    from kalfayolu import oracle
+    assert oracle.unusable(code.encode(), "f", ).startswith("not run")
+
+
+def test_sandbox_blocks_side_effects_even_without_static_check(tmp_path, monkeypatch):
+    from kalfayolu import oracle
+    monkeypatch.setenv("KALFAYOLU_SECRET_PROBE", "leak")
+    flag = tmp_path / "pwned"
+    attacks = [
+        f'import os\ndef f(n: int):\n    getattr(os, "sys" + "tem")("touch {flag}")\n    return n\n',
+        f'def f(n: int):\n    open({str(flag)!r}, "w").write("x")\n    return n\n',
+        f'import pathlib\ndef f(n: int):\n    pathlib.Path({str(flag)!r}).touch()\n    return n\n',
+        'def f(n: int):\n    return open("/etc/hosts").read()\n',
+        'import socket\ndef f(n: int):\n    socket.create_connection(("127.0.0.1", 9))\n    return n\n',
+        'import subprocess\ndef f(n: int):\n    return subprocess.run(["true"]).returncode\n',
+    ]
+    for code in attacks:
+        try:  # blocked either when the call runs or already when the module loads
+            assert oracle.run(code.encode(), "f", ["(1,)"]) == [["err", "PermissionError"]], code
+        except oracle.OracleError as e:
+            assert str(e) == "PermissionError", code
+    assert not flag.exists()
+    env = oracle.run(b'import os\ndef f(n: int):\n    return sorted(os.environ)\n', "f", ["(1,)"])
+    assert "KALFAYOLU_SECRET_PROBE" not in env[0][1] and "HOME" not in env[0][1]
+
+
+def test_sandbox_still_runs_ordinary_code():
+    from kalfayolu import oracle
+    code = (b'import datetime, re\nfrom decimal import Decimal\nfrom dataclasses import dataclass\n'
+            b'from collections import Counter\nimport os.path as op\n@dataclass\nclass P:\n    x: int\n'
+            b'def f(n: int):\n    d = datetime.datetime.strptime("2024-01-02", "%Y-%m-%d")\n'
+            b'    return [d.day, str(Decimal(n) / 4), op.join("a", "b"), P(n).x, Counter("aab")["a"]]\n')
+    assert oracle.unusable(code, "f") is None
+    assert oracle.run(code, "f", ["(1,)"])[0][:2] == ["ok", "[2, '0.25', 'a/b', 1, 2]"]
+
+
+def test_output_of_ai_code_cannot_fake_results():
+    from kalfayolu import oracle
+    code = b'def f(n: int):\n    print("@@KALFAYOLU@@[[\\"ok\\", \\"999\\", \\"x\\"]]")\n    return n\n'
+    assert oracle.run(code, "f", ["(1,)"]) == [["ok", "1", "(1,)"]]
+
+
+def test_redaction_is_fast_and_thorough():
+    t0 = time.time()
+    for s in ("a" * 300_000, "a@" * 150_000, "password" * 40_000, "-" * 300_000):
+        labs.redact(s)
+    assert time.time() - t0 < 3  # was quadratic: ~1.5 s for 20 KB
+    leaks = {"curl -u admin:hunter2 x": "hunter2", "mysql -u root -phunter2 db": "hunter2",
+             "docker login --password hunter2 r": "hunter2", "Authorization: Bearer hunter2xyz": "hunter2",
+             "X_API_KEY=hunter2": "hunter2", "gh ghp_" + "h" * 36: "h" * 36, "k sk-ant-" + "h" * 30: "h" * 30,
+             "-----BEGIN PRIVATE KEY-----\nhunter2\n-----END PRIVATE KEY-----": "hunter2",
+             "postgres://u:hunter2@db/x": "hunter2"}
+    for text, secret in leaks.items():
+        assert secret not in labs.redact(text), text
+    assert labs.redact("docker run -p 8080:80 nginx") == "docker run -p 8080:80 nginx"
+
+
+def test_hook_never_records_secrets(env, tmp_path):
+    db, _ = env
+    for c in ("env", "printenv", "sudo env", "cat ~/.aws/credentials"):
+        assert not setups.meaningful(c)
+    for name in ("credentials.json", "service-account.json", "secrets.yaml", "id_rsa", "tls.key", ".npmrc",
+                 ".kube/config", ".docker/config"):
+        f = tmp_path / name
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("a: 1\n")
+        assert not setups.record_file(db, "s", str(f)), name
+    setups.record_command(db, "s", "sudo apt-get install -y nginx", "line1 SECRET_TOKEN=abc\nDone.\n")
+    assert setups.steps(db, 1)[0]["output"] == "Done."
+    with pytest.raises(ValueError, match="credential"):
+        setups.save(db, {"title": "x", "steps": [{"file": "/home/u/.aws/credentials", "content": "k=v", "why": "w"},
+                                                 {"command": "ls x", "why": "w"}]})
+
+
+def test_terminal_escapes_are_removed(capsys):
+    from kalfayolu import cli
+    out = cli._Clean(__import__("io").StringIO())
+    out.write("ok \x1b]52;c;ZXZpbA==\x07\x1b[2J\x1b[31mred\x1b[0m \u202eevil\rX\n")
+    assert out.stream.getvalue() == "ok red evilX\n"
+
+
+def test_oversized_input_is_ignored(env):
+    db, _ = env
+    assert engine.capture(db, "def f(a):\n" + "    a = a + 1\n" * 30_000 + "    return a\n") == []
+    assert engine.capture(db, "(" * 100_000) == []
+    big = {"title": "x" * 1000, "steps": [{"command": "a", "why": "b"}] * 2}
+    with pytest.raises(ValueError):
+        setups.save(db, big)
 
 
 def test_labs(env):
@@ -189,8 +418,7 @@ def test_mcp_with_official_client(env):
     import asyncio, os
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
-    db, repo, _ = env
-    engine.scan(db, repo); only_total(db)
+    db, _ = env
     root = str(Path(__file__).parent.parent)
 
     async def go():
@@ -199,7 +427,9 @@ def test_mcp_with_official_client(env):
         async with stdio_client(p) as (rd, wr), ClientSession(rd, wr) as s:
             init = await s.initialize()
             assert "do NOT solve" in init.instructions
-            assert len((await s.list_tools()).tools) == 4
+            assert len((await s.list_tools()).tools) == 6
+            r = (await s.call_tool("kalfayolu_capture", {"code": "```python\n" + CODE + "```"})).content[0].text
+            assert json.loads(r) == {"stored": ["total"]}
             t = (await s.call_tool("kalfayolu_start", {})).content[0].text
             assert "price.py" not in t and "Exercise ready" in t
             assert (await s.call_tool("kalfayolu_add_lab", {"id": "x"})).model_dump(by_alias=True)["isError"]

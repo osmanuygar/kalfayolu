@@ -1,174 +1,142 @@
-"""Scanning, exercise generation and grading."""
+"""Capturing code, exercise generation and grading. No git, no test suite needed."""
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
-import io
-import os
+import json
 import random
 import re
-import shlex
 import shutil
-import subprocess
-import sys
-import tarfile
-import tempfile
 import time
 from pathlib import Path
 
-from . import mutate, store
+from . import mutate, oracle, setups, store
 from .i18n import t
 
-AGENT = re.compile(
-    r"(co-authored-by:.*(claude|copilot|cursor|codex|devin|gemini|aider|jules|windsurf))"
-    r"|(generated (with|by).*(claude|codex|cursor|copilot|gemini))", re.I)
-MAX_RUNS = 12        # max test runs per "next"
+MAX_RUNS = 20        # max grading runs per "next"
 PROBE_AFTER = 21     # days
 CONTROL_PERCENT = 20
+MIN_LINES = 3        # shorter functions aren't worth an exercise
+MAX_CODE = 200_000   # bytes; larger input is ignored (parsing it could be slow or crash)
+MAX_EXAMPLES = 20
+MAX_EXAMPLE_LEN = 500
+FENCE = re.compile(r"```[ \t]*(python|py|python3)?[ \t]*\n(.*?)```", re.S | re.I)
 
 
 class KalfaYoluError(Exception):
     pass
 
 
-def git(repo, *args, binary=False):
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
-    if p.returncode:
-        raise KalfaYoluError(p.stderr.decode(errors="replace").strip() or "git error")
-    return p.stdout if binary else p.stdout.decode(errors="replace")
+# ---------- capturing code ----------
+
+def extract(text: str) -> list[str]:
+    """Code from an LLM answer: fenced ```python blocks, or the whole text if it is code."""
+    blocks = [m[2] for m in FENCE.finditer(text) if m[1] or not re.match(r"\s*[{<$]", m[2])]
+    return blocks or [text]
 
 
-def is_test(path: str) -> bool:
-    p = Path(path)
-    return (any(x in ("test", "tests") for x in p.parts[:-1])
-            or p.name.startswith("test_") or p.name.endswith("_test.py")
-            or p.name in ("conftest.py", "pytest.ini", "tox.ini", "setup.cfg",
-                          "pyproject.toml", "sitecustomize.py"))
+def capture(db, source, origin=None, examples=None, only=None) -> list[str]:
+    """Stores the top-level functions in source. Returns the names stored or updated.
 
-
-# ---------- repositories and scanning ----------
-
-def add_repo(db, path, test_cmd=None, timeout=120):
-    root = Path(git(path, "rev-parse", "--show-toplevel").strip())
-    if not test_cmd:
-        venv = next((root / v / "bin/python" for v in (".venv", "venv")
-                     if (root / v / "bin/python").exists()), sys.executable)
-        test_cmd = f"{shlex.quote(str(venv))} -m pytest -q -x -p no:cacheprovider"
-    db.execute("INSERT INTO repos(path,test_cmd,timeout) VALUES(?,?,?) ON CONFLICT(path) "
-               "DO UPDATE SET test_cmd=excluded.test_cmd, timeout=excluded.timeout, good_sha=NULL",
-               (str(root), test_cmd, timeout))
+    origin: where the code came from (a file path or a label). Same origin + name = same function.
+    examples: {func: ["arg1, arg2", ...]} example calls, optional.
+    only: limit to these function names (e.g. the part an agent just edited).
+    """
+    raw = source.encode("utf-8") if isinstance(source, str) else source
+    raw = raw.replace(b"\r\n", b"\n").lstrip(b"\xef\xbb\xbf")
+    if len(raw) > MAX_CODE:
+        return []
+    try:
+        funcs = mutate.functions(raw)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    examples = examples if isinstance(examples, dict) else {}
+    origin = origin or "snippet-" + hashlib.sha256(raw).hexdigest()[:8]
+    stored = []
+    for name, fn in funcs.items():
+        if "." in name or (only is not None and name not in only):
+            continue  # methods need an instance; only top-level functions
+        if fn.end_lineno - fn.lineno < MIN_LINES:
+            continue
+        given = examples.get(name)
+        given = [e for e in given if isinstance(e, str) and len(e) <= MAX_EXAMPLE_LEN] if isinstance(given, list) else []
+        ex = json.dumps(given[:MAX_EXAMPLES], ensure_ascii=False)
+        key = hashlib.sha256(f"{origin}:{name}".encode()).digest()
+        control = int(key[0] * 100 // 256 < CONTROL_PERCENT)
+        old = db.execute("SELECT source FROM units WHERE origin=? AND func=?", (origin, name)).fetchone()
+        if old is None:
+            db.execute("INSERT INTO units(origin,func,source,examples,added_at,control) VALUES(?,?,?,?,?,?)",
+                       (origin, name, raw, ex, time.time(), control))
+        elif _body(old["source"], name) != _body(raw, name):
+            db.execute("UPDATE units SET source=?,examples=?,inputs=NULL,unchecked=NULL WHERE origin=? AND func=?",
+                       (raw, ex, origin, name))
+        else:
+            continue
+        stored.append(name)
     db.commit()
-    return db.execute("SELECT * FROM repos WHERE path=?", (str(root),)).fetchone()
+    return stored
 
 
-def _changed_lines(repo, sha):
-    """file -> new line numbers touched by the commit."""
-    out, cur = {}, None
-    diff = git(repo, "-c", "core.quotepath=off", "show", "--format=", "--unified=0",
-               "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", sha, "--", "*.py")
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            cur = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
-        elif line.startswith("@@") and cur:
-            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
-            a, n = int(m[1]), int(m[2] or 1)
-            out.setdefault(cur, set()).update(range(a, a + max(n, 1)))
+def _body(raw, name):
+    try:
+        fn = mutate.functions(raw).get(name)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    return ast.dump(fn) if fn else None
+
+
+def changed_functions(raw: bytes, new_text: str) -> set[str]:
+    """Top-level functions in raw that contain any line of new_text."""
+    lines = {x.strip() for x in new_text.splitlines() if len(x.strip()) > 3}
+    src = raw.decode("utf-8", "replace").splitlines()
+    out = set()
+    for name, fn in mutate.functions(raw).items():
+        body = {x.strip() for x in src[fn.lineno - 1:fn.end_lineno]}
+        if lines & body or (not lines and new_text.strip() in "\n".join(src[fn.lineno - 1:fn.end_lineno])):
+            out.add(name)
     return out
 
 
-def scan(db, repo, days=90, all_commits=False):
-    root = repo["path"]
-    log = git(root, "log", f"--since={days} days ago", "--no-merges",
-              "--format=%H%x1f%s%x1f%B%x1e")
-    commits = [c.strip("\n").split("\x1f") for c in log.split("\x1e") if c.strip()]
-    picked = [c for c in commits if all_commits or AGENT.search(c[2])]
-    head, added = {}, 0
-    for sha, subject, _ in picked:
-        for file, lines in _changed_lines(root, sha).items():
-            if is_test(file):
-                continue
-            try:
-                if file not in head:
-                    head[file] = mutate.functions(git(root, "show", f"HEAD:{file}", binary=True))
-                then = mutate.functions(git(root, "show", f"{sha}:{file}", binary=True))
-            except (KalfaYoluError, SyntaxError, ValueError):
-                continue
-            for name, fn in then.items():
-                now = head[file].get(name)
-                if (now is None or now.end_lineno - now.lineno < 3
-                        or not lines & set(range(fn.lineno, fn.end_lineno + 1))):
-                    continue
-                key = hashlib.sha256(f"{root}:{file}:{name}".encode()).digest()
-                control = int(key[0] * 100 // 256 < CONTROL_PERCENT)
-                added += db.execute(
-                    "INSERT OR IGNORE INTO units(repo_id,file,func,commit_sha,commit_msg,added_at,control)"
-                    " VALUES(?,?,?,?,?,?,?)",
-                    (repo["id"], file, name, sha, subject, time.time(), control)).rowcount
-    db.commit()
-    return {"commits": len(commits), "agent": len(picked), "added": added}
-
-
-# ---------- running tests ----------
-
-def checkout(repo_path, sha, dest: Path):
-    dest.mkdir(parents=True, exist_ok=True)
-    data = git(repo_path, "archive", "--format=tar", sha, binary=True)
-    with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        if hasattr(tarfile, "tar_filter"):
-            t.extractall(dest, filter="tar")
-        else:
-            t.extractall(dest)
-
-
-def run_tests(repo, cwd: Path):
-    """-> (state, output); state: pass | fail | error | timeout"""
-    path = os.pathsep.join([str(cwd), str(cwd / "src"), os.environ.get("PYTHONPATH", "")])
-    env = dict(os.environ, PYTHONPATH=path.rstrip(os.pathsep), PYTHONDONTWRITEBYTECODE="1",
-               PY_COLORS="0", NO_COLOR="1")
+def hook(payload: dict, db) -> list[str]:
+    """Claude Code PostToolUse payload: Python functions, plus commands and config files for setups."""
+    tool, inp = payload.get("tool_name"), payload.get("tool_input") or {}
+    path = inp.get("file_path") or ""
+    if tool == "Bash" or (tool in ("Write", "Edit", "MultiEdit") and not path.endswith(".py")):
+        setups.hook(payload, db)
+        return []
+    if not path.endswith(".py") or _looks_like_test(path):
+        return []
     try:
-        p = subprocess.run(shlex.split(repo["test_cmd"]), cwd=cwd, env=env, text=True,
-                           errors="replace", timeout=repo["timeout"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except subprocess.TimeoutExpired:
-        return "timeout", t(f"did not finish within {repo['timeout']} s", f"{repo['timeout']} saniyede bitmedi")
-    except OSError as e:
-        return "error", str(e)
-    if p.returncode == 0:
-        return "pass", p.stdout
-    # pytest: 1 = tests failed; anything else is a collection/usage error
-    bad = "pytest" in repo["test_cmd"] and p.returncode != 1
-    return ("error" if bad else "fail"), p.stdout
+        p = Path(path)
+        if not p.is_file() or p.stat().st_size > MAX_CODE:
+            return []
+        raw = p.read_bytes()
+    except OSError:
+        return []
+    if tool == "Write":
+        only = None
+    elif tool == "Edit":
+        only = changed_functions(raw, inp.get("new_string") or "")
+    elif tool == "MultiEdit":
+        only = set()
+        for e in inp.get("edits") or []:
+            only |= changed_functions(raw, e.get("new_string") or "")
+    else:
+        return []
+    return capture(db, raw, origin=str(Path(path).resolve()), only=only)
 
 
-def _failing(output):
-    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
-    names = re.findall(r"^FAILED (\S+)", output, re.M)
-    return "\n".join(names) or "\n".join(output.strip().splitlines()[-5:])
-
-
-def _ensure_baseline(db, repo, sha):
-    if repo["good_sha"] == sha:
-        return
-    with tempfile.TemporaryDirectory(prefix="kalfayolu-") as tmp:
-        checkout(repo["path"], sha, Path(tmp))
-        state, out = run_tests(repo, Path(tmp))
-    if state != "pass":
-        raise KalfaYoluError(
-            t(f"Tests don't pass on the clean code ({state}), so I can't generate an exercise.\n",
-              f"Testler temiz kodda geçmiyor ({state}), egzersiz üretemem.\n")
-            + t("Command: ", "Komut: ") + repo["test_cmd"] + t("\n--- last lines ---\n", "\n--- son satırlar ---\n")
-            + "\n".join(out.strip().splitlines()[-12:])
-            + t("\nSet the right command with 'kalfayolu init <repo> --test-cmd \"...\"' (use absolute paths).",
-                "\nDoğru komutu 'kalfayolu init <repo> --test-cmd \"...\"' ile ver (yollar mutlak olsun)."))
-    db.execute("UPDATE repos SET good_sha=? WHERE id=?", (sha, repo["id"]))
-    db.commit()
+def _looks_like_test(path: str) -> bool:
+    p = Path(path)
+    return (any(x in ("test", "tests") for x in p.parts[:-1])
+            or p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py")
 
 
 # ---------- exercises ----------
 
 def active(db):
-    return db.execute("SELECT e.*,u.file,u.func,u.step,u.repo_id,u.commit_sha,u.commit_msg "
-                      "FROM exercises e JOIN units u ON u.id=e.unit_id "
+    return db.execute("SELECT e.*,u.origin,u.func,u.step,u.added_at FROM exercises e JOIN units u ON u.id=e.unit_id "
                       "WHERE e.result IS NULL ORDER BY e.id DESC LIMIT 1").fetchone()
 
 
@@ -176,7 +144,7 @@ def _candidates(db, probe):
     now = time.time()
     if probe:
         old = now - PROBE_AFTER * store.DAY
-        base = ("SELECT * FROM units u WHERE added_at<=? AND control=? {} AND NOT EXISTS("
+        base = ("SELECT * FROM units u WHERE added_at<=? AND control=? AND unchecked IS NULL {} AND NOT EXISTS("
                 "SELECT 1 FROM exercises e WHERE e.unit_id=u.id AND e.probe=1) ORDER BY RANDOM()")
         ctrl = db.execute(base.format(""), (old, 1)).fetchall()
         prac = db.execute(base.format("AND EXISTS(SELECT 1 FROM exercises e WHERE e.unit_id=u.id "
@@ -185,39 +153,57 @@ def _candidates(db, probe):
             "SELECT u.control,COUNT(*) FROM exercises e JOIN units u ON u.id=e.unit_id "
             "WHERE e.probe=1 GROUP BY 1")}
         return ctrl + prac if done.get(1, 0) <= done.get(0, 0) else prac + ctrl
-    due = db.execute("SELECT * FROM units WHERE control=0 AND due_at<=? ORDER BY due_at", (now,)).fetchall()
-    new = db.execute("SELECT * FROM units WHERE control=0 AND due_at IS NULL ORDER BY RANDOM()").fetchall()
+    q = "SELECT * FROM units WHERE control=0 AND unchecked IS NULL AND "
+    due = db.execute(q + "due_at<=? ORDER BY due_at", (now,)).fetchall()
+    new = db.execute(q + "due_at IS NULL ORDER BY RANDOM()").fetchall()
     return due + new
 
 
-def _build(db, repo, unit, sha, kind, budget):
-    """Builds an exercise the tests actually catch. budget: [runs left]"""
-    try:
-        raw = git(repo["path"], "show", f"{sha}:{unit['file']}", binary=True)
-        if kind == "write":
-            options = [m for m in [mutate.blank(raw, unit["func"])] if m]
-        else:
-            seen = {(r["op"], r["skill"]) for r in db.execute(
-                "SELECT op,skill FROM exercises WHERE unit_id=?", (unit["id"],))}
-            options = mutate.mutants(raw, unit["func"])
-            random.shuffle(options)
-            options.sort(key=lambda m: (m.op, m.skill) in seen)  # unseen kinds first
-    except (KalfaYoluError, SyntaxError, ValueError):
-        return None, True
-    if not options:
-        return None, True
-    with tempfile.TemporaryDirectory(prefix="kalfayolu-") as tmp:
-        checkout(repo["path"], sha, Path(tmp))
-        target = Path(tmp) / unit["file"]
-        for m in options[:6]:
-            if budget[0] <= 0:
-                return None, False
-            budget[0] -= 1
-            target.write_bytes(m.source)
-            state, out = run_tests(repo, Path(tmp))
-            if state == "fail":
-                return (m, raw, _failing(out)), True
-    return None, True
+def _inputs(db, unit):
+    """-> (inputs, expected), computing and storing the inputs the first time."""
+    raw, func = unit["source"], unit["func"]
+    why = oracle.unusable(raw, func)
+    if why:
+        raise oracle.OracleError(why)
+    if unit["inputs"]:
+        inputs = json.loads(unit["inputs"])
+        expected = oracle.run(raw, func, inputs)
+        if sum(r[0] == "ok" for r in expected) >= oracle.MIN_OK:
+            return inputs, expected
+    inputs, expected = oracle.baseline(raw, func, json.loads(unit["examples"] or "[]"))
+    db.execute("UPDATE units SET inputs=? WHERE id=?", (json.dumps(inputs), unit["id"]))
+    db.commit()
+    return inputs, expected
+
+
+def _build(db, unit, kind, budget, inputs, expected):
+    """Builds an exercise the comparison actually catches. -> (mutant, failing) or None"""
+    raw = unit["source"]
+    if kind == "write":
+        options = [m for m in [mutate.blank(raw, unit["func"])] if m]
+    else:
+        seen = {(r["op"], r["skill"]) for r in db.execute(
+            "SELECT op,skill FROM exercises WHERE unit_id=?", (unit["id"],))}
+        options = mutate.mutants(raw, unit["func"])
+        random.shuffle(options)
+        options.sort(key=lambda m: (m.op, m.skill) in seen)  # unseen kinds first
+    for m in options[:8]:
+        if budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        try:
+            got = oracle.run(m.source, unit["func"], inputs)
+        except oracle.OracleError:
+            continue  # e.g. the mutant hangs at import time
+        diff = oracle.compare(unit["func"], inputs, expected, got)
+        if diff:
+            return m, "\n".join(diff)
+    return None
+
+
+def file_name(origin: str) -> str:
+    name = Path(origin).name if origin.endswith(".py") else ""
+    return name if re.fullmatch(r"[\w.-]+\.py", name) else "exercise.py"
 
 
 def start(db, kind=None, hard=False, probe=False):
@@ -230,75 +216,76 @@ def start(db, kind=None, hard=False, probe=False):
         raise KalfaYoluError(
             t(f"Nothing is ready to measure yet (functions must be {PROBE_AFTER} days old).",
               f"Ölçüm için hazır konu yok (konular {PROBE_AFTER} gün eskimeli).") if probe
-            else t("Nothing left for today. Use 'kalfayolu scan' for new code or 'kalfayolu lab' for incidents.",
-                   "Bugünlük konu yok. Yeni kod için 'kalfayolu scan', olay analizi için 'kalfayolu lab'."))
-    budget, untested, failed_repos = [MAX_RUNS], [], {}
+            else t("Nothing left for today. Add code your AI wrote with 'kalfayolu add', or try 'kalfayolu lab'.",
+                   "Bugünlük konu yok. AI'ın yazdığı kodu 'kalfayolu add' ile ekle ya da 'kalfayolu lab' dene."))
+    budget, skipped = [MAX_RUNS], []
     for unit in units:
         if budget[0] <= 0:
             break
-        repo = db.execute("SELECT * FROM repos WHERE id=?", (unit["repo_id"],)).fetchone()
-        if repo["id"] in failed_repos:
-            continue
         try:
-            sha = git(repo["path"], "rev-parse", "HEAD").strip()
-            if unit["untested_sha"] == sha:
-                continue
-            _ensure_baseline(db, repo, sha)
-        except KalfaYoluError as e:
-            failed_repos[repo["id"]] = f"{repo['path']}: {e}"
+            budget[0] -= 1
+            inputs, expected = _inputs(db, unit)
+        except oracle.OracleError as e:
+            db.execute("UPDATE units SET unchecked=? WHERE id=?", (str(e), unit["id"]))
+            db.commit()
+            skipped.append(f"{unit['origin']}::{unit['func']} ({e})")
             continue
         first = "fix" if probe else kind or ("write" if unit["step"] >= 2 and random.random() < .5 else "fix")
         kinds = [first] if kind or probe else [first, "write" if first == "fix" else "fix"]
-        complete = True
         for k in kinds:
-            built, finished = _build(db, repo, unit, sha, k, budget)
-            complete &= finished
+            built = _build(db, unit, k, budget, inputs, expected)
             if built:
-                m, raw, failing = built
+                m, failing = built
+                name = file_name(unit["origin"])
                 cur = db.execute(
-                    "INSERT INTO exercises(unit_id,kind,skill,op,line,head_sha,original,failing,hard,probe,started_at)"
+                    "INSERT INTO exercises(unit_id,kind,skill,op,line,original,file,failing,hard,probe,started_at)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (unit["id"], k, m.skill, m.op, m.line, sha, raw, failing, int(hard), int(probe), time.time()))
+                    (unit["id"], k, m.skill, m.op, m.line, unit["source"], name, failing,
+                     int(hard), int(probe), time.time()))
                 work = store.home() / "work" / str(cur.lastrowid)
                 shutil.rmtree(work, ignore_errors=True)
-                checkout(repo["path"], sha, work)
-                (work / unit["file"]).write_bytes(m.source)
+                work.mkdir(parents=True)
+                (work / name).write_bytes(m.source)
                 db.execute("UPDATE exercises SET workdir=? WHERE id=?", (str(work), cur.lastrowid))
                 db.commit()
-                return active(db), untested
-        if complete and not kind and not probe:
-            db.execute("UPDATE units SET untested_sha=? WHERE id=?", (sha, unit["id"]))
+                return active(db), skipped
+        if budget[0] > 0 and not kind and not probe:
+            db.execute("UPDATE units SET unchecked=? WHERE id=?",
+                       ("no bug the inputs reveal", unit["id"]))
             db.commit()
-            untested.append(f"{unit['file']}::{unit['func']}")
-    if failed_repos:
-        raise KalfaYoluError("\n\n".join(failed_repos.values()))
-    msg = t("Couldn't build an exercise that the tests catch this time.",
-            "Bu turda testlerin yakaladığı bir egzersiz üretemedim.")
-    if untested:
-        msg += t("\nFunctions your tests don't protect:\n  ", "\nTestlerin korumadığı fonksiyonlar:\n  ") + "\n  ".join(untested)
+            skipped.append(f"{unit['origin']}::{unit['func']}")
+    msg = t("Couldn't build an exercise this time.", "Bu turda egzersiz üretemedim.")
+    if skipped:
+        msg += t("\nFunctions I can't grade:\n  ", "\nPuanlayamadığım fonksiyonlar:\n  ") + "\n  ".join(skipped)
     raise KalfaYoluError(msg)
 
 
 def check(db, ex):
-    """Tries the solution on a clean copy; changes to test files are ignored."""
-    repo = db.execute("SELECT * FROM repos WHERE id=?", (ex["repo_id"],)).fetchone()
-    work = Path(ex["workdir"])
-    if not work.exists():
-        raise KalfaYoluError(t("The exercise folder is gone. Close it with 'kalfayolu giveup'.",
-                              "Çalışma klasörü silinmiş. 'kalfayolu giveup' ile kapat."))
-    with tempfile.TemporaryDirectory(prefix="kalfayolu-") as tmp:
-        checkout(repo["path"], ex["head_sha"], Path(tmp))
-        for f in work.rglob("*.py"):
-            rel = f.relative_to(work)
-            if f.is_symlink() or is_test(str(rel)) or "__pycache__" in rel.parts:
-                continue
-            dst = Path(tmp) / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(f.read_bytes())
-        state, out = run_tests(repo, Path(tmp))
+    """Compares your function with the original on the stored inputs."""
+    path = Path(ex["workdir"]) / ex["file"]
+    if not path.exists():
+        raise KalfaYoluError(t("The exercise file is gone. Close it with 'kalfayolu giveup'.",
+                              "Çalışma dosyası silinmiş. 'kalfayolu giveup' ile kapat."))
+    mine = path.read_bytes()
     db.execute("UPDATE exercises SET attempts=attempts+1 WHERE id=?", (ex["id"],))
     db.commit()
-    return state == "pass", out
+    if len(mine) > MAX_CODE:
+        return False, t("The file is too large.", "Dosya çok büyük.")
+    try:
+        mutate.parse(mine)
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
+        return False, t("Syntax error: ", "Sözdizimi hatası: ") + str(e)
+    if _body(mine, ex["func"]) == _body(ex["original"], ex["func"]):
+        return True, ""
+    unit = db.execute("SELECT * FROM units WHERE id=?", (ex["unit_id"],)).fetchone()
+    inputs = json.loads(unit["inputs"])
+    expected = oracle.run(ex["original"], ex["func"], inputs)
+    try:
+        got = oracle.run(mine, ex["func"], inputs)
+    except oracle.OracleError as e:
+        return False, t("Your code didn't run: ", "Kodun çalışmadı: ") + str(e)
+    diff = oracle.compare(ex["func"], inputs, expected, got)
+    return not diff, "\n".join(diff)
 
 
 def finish(db, ex, passed, used_ai=False, why=None):
@@ -350,9 +337,13 @@ def report(db):
     labs = db.execute("SELECT * FROM lab_runs").fetchall()
     if labs:
         skills["incident"] = [sum(bool(l["cause_ok"] and l["action_ok"]) for l in labs), len(labs)]
+    runs = db.execute("SELECT * FROM setup_runs").fetchall()
+    if runs:
+        skills["setup"] = [sum(r["correct"] == r["total"] for r in runs), len(runs)]
     conf = [(r["confidence"], r["result"] == "solo") for r in rows if r["confidence"] is not None]
     conf += [(l["confidence"], bool(l["cause_ok"] and l["action_ok"])) for l in labs
              if l["confidence"] is not None]
+    conf += [(r["confidence"], r["correct"] == r["total"]) for r in runs if r["confidence"] is not None]
     probe = {c: tuple(db.execute(
         "SELECT COUNT(*),COALESCE(SUM(e.result='solo'),0) FROM exercises e JOIN units u ON u.id=e.unit_id "
         "WHERE e.probe=1 AND e.result IS NOT NULL AND u.control=?", (c,)).fetchone()) for c in (0, 1)}
@@ -363,13 +354,14 @@ def report(db):
             "probe": {"practiced": {"n": probe[0][0], "solved": probe[0][1]},
                       "control": {"n": probe[1][0], "solved": probe[1][1]}},
             "functions": {"total": units[0], "control": units[1], "started": units[2]},
-            "unprotected": [f"{r['file']}::{r['func']}" for r in db.execute(
-                "SELECT file,func FROM units WHERE untested_sha IS NOT NULL ORDER BY file")]}
+            "unchecked": [f"{r['origin']}::{r['func']} ({r['unchecked']})" for r in db.execute(
+                "SELECT origin,func,unchecked FROM units WHERE unchecked IS NOT NULL ORDER BY origin")]}
 
 
 def counts(db):
     now = time.time()
     q = lambda s, *a: db.execute(s, a).fetchone()[0]
-    return {"due": q("SELECT COUNT(*) FROM units WHERE control=0 AND due_at<=?", now),
-            "new": q("SELECT COUNT(*) FROM units WHERE control=0 AND due_at IS NULL"),
+    return {"due": q("SELECT COUNT(*) FROM units WHERE control=0 AND unchecked IS NULL AND due_at<=?", now),
+            "new": q("SELECT COUNT(*) FROM units WHERE control=0 AND unchecked IS NULL AND due_at IS NULL"),
+            "setups": setups.due_count(db),
             "open": active(db) is not None}

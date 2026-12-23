@@ -28,6 +28,7 @@ SKILLS = {
     "flow": ("Loops and control flow", "Döngü ve akış kontrolü"),
     "rewrite": ("Writing from scratch", "Sıfırdan yazma"),
     "incident": ("Incident analysis", "Olay analizi"),
+    "setup": ("Setup and configuration", "Kurulum ve yapılandırma"),
 }
 
 
