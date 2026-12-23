@@ -1,23 +1,31 @@
 # Kalfa Yolu
 
-**Short, AI-free practice generated from the code your agents wrote, graded by your own tests.**
+**Short, AI-free practice generated from the code your AI wrote. Works with any LLM, no git or test suite needed.**
 
 > **İsim nereden geliyor?** Zanaatta *kalfa*, çıraklığı geride bırakmış ama henüz usta olmamış kişidir;
 > işi izleyerek değil, kendi eliyle yaparak öğrenir. *Kalfa Yolu*, çıraklıktan ustalığa giden bu yolun adı.
 > Buradaki kalfa yazılım değil, sensin: agent işi yapar, sen de elini sıcak tutarsın.
 
-Coding agents get the work done, but the person watching gets less practice. Kalfa Yolu takes functions
-your agents recently committed, breaks them in small ways, and asks you to fix them by hand.
+AI assistants get the work done, but the person watching gets less practice. Kalfa Yolu quietly collects what
+your AI does for you and turns it into short practice:
+
+- **Code** it wrote: functions are broken in small ways later, and you fix them by hand.
+- **Setups** it did (installing a server, writing a config, wiring up Docker): you learn each step first, then
+  review it with fill-in-the-blank, ordering and "why" questions.
 
 ```
-git history → agent commits → functions → inject a bug / remove the body
-            → do the tests catch it? → you solve it → tests run on a clean copy → review schedule
+AI writes code → captured in the background (MCP / hook / paste)
+               → inject a bug or remove the body → you solve it
+               → your version is compared with the original on the same inputs → review schedule
 ```
 
-- **No LLM needed.** Code exercises are generated from the syntax tree and graded by your test suite.
+- **Any LLM.** Claude Code, Claude Desktop, Cursor, Windsurf and other MCP clients capture code automatically.
+  For a chat in the browser, paste the answer into `kalfayolu add`.
+- **No git, no test suite.** The original function is the reference: your version and the original run on the
+  same inputs and the results are compared.
+- **No LLM needed for practice.** Exercises are generated from the syntax tree.
 - **Local.** No network calls. Everything is stored in `~/.kalfayolu`.
-- **No runtime dependencies.** Python 3.10+ and git.
-- **Your repository is never modified.** You work in a copy.
+- **No runtime dependencies.** Python 3.10+.
 
 Output is in English by default. For Turkish output and labs: `export KALFAYOLU_LANG=tr`
 
@@ -26,23 +34,41 @@ Output is in English by default. For Turkish output and labs: `export KALFAYOLU_
 ```bash
 git clone https://github.com/osmanuygar/kalfayolu
 pipx install ./kalfayolu
-kalfayolu init ~/my-project
 ```
 
-`init` registers the repository and scans the last 90 days. Agent commits are recognized by their trailers
-(for example `Co-Authored-By: Claude`). If you don't use trailers, scan everything:
+## Collecting code
+
+Pick one or more; they all feed the same pool.
+
+**MCP (any MCP client, in the background).** The server tells the agent to send every Python function it writes
+to `kalfayolu_capture`:
 
 ```bash
-kalfayolu scan --all
+claude mcp add kalfayolu -s user -- kalfayolu mcp
 ```
 
-A `.venv` or `venv` in the project is used automatically. Otherwise, pass a test command with absolute paths:
+For other clients, add a stdio server with the command `kalfayolu mcp`.
+
+**Claude Code hook (no agent cooperation needed).** In `~/.claude/settings.json`:
+
+```json
+{"hooks": {"PostToolUse": [{"matcher": "Write|Edit|MultiEdit|Bash",
+                            "hooks": [{"type": "command", "command": "kalfayolu hook"}]}]}}
+```
+
+Only the Python functions the agent actually edited are stored. Shell commands and config files written in the
+same session are recorded as a setup, but a session only shows up as one if it really installed or configured
+something (package managers, Docker, systemctl, config files...). Routine commands such as `ls`, `git status` or
+`pytest` are left out. The hook never prints and never fails.
+
+**Paste (ChatGPT, Gemini or any chat).** Paste the whole answer. ```` ```python ```` blocks become code
+exercises; ```` ```bash ```` and config blocks (YAML, TOML, nginx, Dockerfile...) become a setup, and the sentence
+before each block is kept as its reason:
 
 ```bash
-kalfayolu init ~/my-project --test-cmd "/path/to/python -m pytest -q -x"
+pbpaste | kalfayolu add -            # or just: kalfayolu add, then paste and press Ctrl-D
+kalfayolu add utils.py --name utils  # a file; the same --name updates it later
 ```
-
-> `next` and `check` run the project's test suite on your machine. Only add repositories you trust.
 
 ## Usage
 
@@ -52,13 +78,75 @@ kalfayolu init ~/my-project --test-cmd "/path/to/python -m pytest -q -x"
 | `kalfayolu next --kind fix` | Find and fix an injected bug |
 | `kalfayolu next --kind write` | Rewrite a function body from scratch |
 | `kalfayolu next --hard` | Don't reveal where the bug is |
-| `kalfayolu check` | Test your solution on a clean copy |
+| `kalfayolu check` | Compare your solution with the original |
 | `kalfayolu hint` | Get a gradual hint (the result counts as assisted) |
 | `kalfayolu giveup` | Show the solution and ask again tomorrow |
+| `kalfayolu setup [id]` | Learn a recorded setup, later review it |
+| `kalfayolu setup <id> --steps` | Just list the recorded steps |
 | `kalfayolu lab [id]` | Practice incident analysis |
-| `kalfayolu report` | Skill map, confidence gap and functions your tests don't protect |
+| `kalfayolu report` | Skill map, confidence gap and functions that can't be graded |
+| `kalfayolu status --quiet` | One line when something is due (put it in your shell prompt) |
 
 Functions come back after 1, 3, 7, 16, 35 and 90 days, with a different kind of bug when one is available.
+
+## How grading works
+
+For each function, inputs are generated from its type hints, defaults and the constants in its body; examples
+the agent sends with `kalfayolu_capture` are used first. Inputs the original rejects with a `TypeError` are
+dropped, and so are results that aren't repeatable. A bug only becomes an exercise if these inputs reveal it.
+Your solution passes when it gives the same result (or raises the same exception type) on every input, so an
+equivalent solution written differently passes too.
+
+Only definitions are executed: top-level calls and `if __name__ == "__main__":` blocks are skipped.
+
+## Security
+
+Code written by an AI is treated as untrusted: an agent can be steered by a prompt injection into capturing
+something harmful, and that code runs later, outside the agent's own permission system. So it is locked down
+in layers:
+
+1. **Static check before anything runs.** Only pure standard-library modules may be imported (`math`, `re`,
+   `json`, `datetime`, `decimal`, `dataclasses`, `collections`, `os.path`...). Reflection is refused: `getattr`,
+   `eval`, `exec`, `open`, `__class__`, `__subclasses__`, `__globals__` and similar. Functions that don't pass are
+   listed in `kalfayolu report` and never run.
+2. **A locked-down process.** Each run is a fresh Python process with a [runtime audit hook](https://peps.python.org/pep-0578/)
+   that refuses file writes, reading files outside Python's own library, network, subprocesses and other
+   side effects, even if something slipped past the static check.
+3. **No secrets to read.** The process gets an empty environment (no tokens, keys or `HOME`), a temporary
+   working folder, a time limit per call and per run, and on Unix resource limits (CPU, no file writes, no new
+   processes, memory where the OS supports it). The code's own output is discarded, so it can't fake a result.
+
+Recorded text is also handled carefully:
+
+- Passwords, tokens and keys are masked in setups and labs (`--password x`, `-u user:pass`, `mysql -p...`,
+  `Bearer ...`, URLs with credentials, private key blocks, GitHub/Anthropic/OpenAI/Slack/Google/AWS key formats).
+  Every value in a `.env` file is hidden, and files such as `credentials.json`, `id_rsa`, `*.pem`, `*.key`,
+  `.npmrc` or `~/.kube/config` are never recorded. Commands that print secrets (`env`, `printenv`) are skipped,
+  and only the last line of a command's output is kept.
+- Terminal control sequences are stripped from everything Kalfa Yolu prints, so stored text can't rewrite
+  your screen or write to your clipboard.
+- Input sizes are capped (code 200 KB, pasted text 1 MB, labs 100 KB, MCP messages 2 MB), and every pattern
+  that scans untrusted text runs in linear time.
+- `~/.kalfayolu` is kept private to your user (`0700`).
+
+No filter is perfect. Check what was recorded (`kalfayolu setup <id> --steps`) before you share anything, and
+don't capture code you wouldn't run yourself. Kalfa Yolu has no third-party runtime dependencies.
+
+## Setups: learning what the AI set up for you
+
+When an agent installs or configures something you don't know, Kalfa Yolu records it and helps you learn it.
+
+1. **Learn.** `kalfayolu setup <id>` goes through the steps. For each one you first write what you think it does,
+   then you see the reason and a common mistake. Guessing first makes the answer stick better than just reading.
+2. **Review.** From the next day on, the same setup comes back with a few questions: fill in a blanked part of a
+   command or config line, put steps in order, choose why a step was needed. Answers are compared with what was
+   recorded; nothing is generated at practice time. Reviews follow the same 1, 3, 7, 16, 35, 90-day schedule.
+
+The reasons come from the agent: through MCP it records the steps with `kalfayolu_capture_setup`, with a short
+why for each, after you agree. A setup recorded only by the hook has no reasons; you still get the walkthrough,
+fill-in-the-blank and ordering questions, and it tells you to look up what you can't explain.
+
+Passwords, tokens and keys are masked, and credential files are never recorded (see [Security](#security)).
 
 ## Incident labs
 
@@ -71,17 +159,11 @@ scenarios are included:
 
 To write your own, copy a file from `kalfayolu/labs/en/` to `~/.kalfayolu/labs/` and change its `id`.
 
-## Connect an agent (optional)
+## What the agent can do
 
-Kalfa Yolu includes an MCP server:
-
-```bash
-claude mcp add kalfayolu -s user -- kalfayolu mcp
-```
-
-The agent can start an exercise, read your summary and, with your approval, turn a real incident into a lab.
-The MCP tools never return a solution. Not reading the exercise files is only an instruction to the agent, not
-a technical barrier, so don't open an agent in the exercise folder.
+Through MCP the agent can store code, record a setup with your agreement, start an exercise, read your summary and, with your approval, turn a real
+incident into a lab. The MCP tools never return a solution. Not reading the exercise files is only an
+instruction to the agent, not a technical barrier, so don't open an agent in the exercise folder.
 
 Passwords, tokens, emails and IP addresses are masked in labs added this way. The filter is basic: read the
 file before you share it.
@@ -94,9 +176,15 @@ If practiced functions don't do better, the tool isn't helping you. Don't draw c
 
 ## Limitations
 
-- Code exercises support Python only, and only committed code.
-- Functions without effective tests can't become exercises. The report lists the ones it finds.
+- Setup questions are only as good as what was recorded: without the agent's reasons there are no "why"
+  questions, and a blank may have another correct answer that isn't accepted.
+- Code exercises support Python only, and only top-level functions (not methods or async functions).
+- A function needs inputs that can be built from literals: numbers, strings, lists, dicts, sets, tuples and
+  `None`. Functions that take your own classes need examples, or they can't be graded.
+- Code exercises only use functions built on the standard library's pure modules; code that needs third-party
+  packages (`numpy`, `requests`...) or touches files or the network is not run.
 - Injected bugs are small: boundaries, boolean logic, arithmetic, guards and loops. They don't cover design mistakes.
+- Generated inputs are not a full test suite: a solution that differs only on inputs nobody tried can pass.
 
 ## Related work
 

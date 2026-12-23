@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kalfayolu"
-version = "0.1.0"
-description = "Short, AI-free practice generated from the code your agents wrote, graded by your own tests"
+version = "0.2.0"
+description = "Short, AI-free practice generated from the code your AI wrote; works with any LLM, no git needed"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
