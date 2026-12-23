@@ -1,0 +1,82 @@
+{
+  "id": "clickhouse-stuck-mutation",
+  "title": "ClickHouse: güncellemeler uygulanmıyor",
+  "briefing": "Saat 09:40. Raporlama ekibi, dün gece çalıştırılan ALTER TABLE ... UPDATE sonucunun events tablosuna yansımadığını söylüyor. Bu sabah verilen iki yeni mutation da bitmedi. SELECT sorguları normal çalışıyor. (Kurgusal senaryo)",
+  "evidence": [
+    {
+      "check": "Disk doluluğuna bak",
+      "output": "/var/lib/clickhouse  %61 dolu, 3.1 TB boş",
+      "key": false
+    },
+    {
+      "check": "system.mutations (is_done = 0)",
+      "output": "mutation_id         command                                      parts_to_do\nmutation_8812.txt   UPDATE price = toUInt32(price_raw) WHERE 1   214\nmutation_8840.txt   DELETE WHERE status = 'test'                 611\nmutation_8841.txt   UPDATE city = trim(city) WHERE 1             611",
+      "key": true
+    },
+    {
+      "check": "latest_fail_reason ve latest_failed_part",
+      "output": "mutation_8812.txt | 20261201_44_44_0 | Code: 6. DB::Exception: Cannot parse string 'N/A' as UInt32",
+      "key": true
+    },
+    {
+      "check": "Aktif merge'ler (system.merges)",
+      "output": "3 merge çalışıyor, ilerleme normal, en uzunu 42 sn",
+      "key": false
+    },
+    {
+      "check": "Replikasyon kuyruğu (system.replication_queue)",
+      "output": "MUTATE_PART kayıtlarında num_tries artıyor (en yüksek 1903); GET_PART ve MERGE_PARTS kayıtlarında birikme yok",
+      "key": false
+    },
+    {
+      "check": "CPU ve bellek",
+      "output": "CPU %34, bellek %48, son 24 saatte belirgin değişiklik yok",
+      "key": false
+    }
+  ],
+  "causes": [
+    {
+      "text": "Hatalı ilk mutation sürekli düşüyor ve sonrakileri de bekletiyor",
+      "why": "8812, 'N/A' değerini sayıya çeviremediği için aynı part'ta tekrar tekrar düşüyor. Sonraki mutation'lar aynı part'larda onu atlayamıyor.",
+      "correct": true
+    },
+    {
+      "text": "Merge havuzu dolu, mutation'lara sıra gelmiyor",
+      "why": "Yalnızca 3 merge var ve hızlı ilerliyorlar.",
+      "correct": false
+    },
+    {
+      "text": "Diskte yeni part yazacak yer yok",
+      "why": "3.1 TB boş alan var.",
+      "correct": false
+    },
+    {
+      "text": "Replikalar arası bağlantı kopuk",
+      "why": "GET_PART kayıtları birikmiyor; sorun yalnızca MUTATE_PART tarafında.",
+      "correct": false
+    }
+  ],
+  "actions": [
+    {
+      "text": "8812'yi KILL MUTATION ile durdur, ifadeyi hatalı değerleri kaldıracak şekilde düzeltip yeniden ver",
+      "why": "Tıkanıklığın kaynağını kaldırır, arkadakiler ilerler. Örneğin toUInt32OrNull/OrZero; hangisinin doğru olduğu iş kuralına bağlıdır. Öldürülen mutation bazı part'lara uygulanmış olabilir, bunu da kontrol et.",
+      "correct": true
+    },
+    {
+      "text": "ClickHouse sunucusunu yeniden başlat",
+      "why": "Mutation'lar kalıcıdır; yeniden başlatınca aynı hatayla devam eder.",
+      "correct": false
+    },
+    {
+      "text": "background_pool_size değerini artır",
+      "why": "Hata kaynak yetersizliği değil, veri dönüşümü hatası.",
+      "correct": false
+    },
+    {
+      "text": "Aynı UPDATE'i tekrar gönder",
+      "why": "Kuyruğa aynı hatayla düşecek bir mutation daha ekler.",
+      "correct": false
+    }
+  ],
+  "explanation": "Mutation'lar part bazında arka planda ve veriliş sırasına göre uygulanır. Biri kalıcı bir hatayla düşerse arkasındakiler de bekler. İlk bakılacak yer system.mutations içindeki latest_fail_reason alanıdır. Büyük bir UPDATE'ten önce dönüşümü SELECT ile denemek bu olayı önler."
+}

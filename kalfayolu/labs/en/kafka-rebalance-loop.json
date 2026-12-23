@@ -1,0 +1,82 @@
+{
+  "id": "kafka-rebalance-loop",
+  "title": "Kafka: lag is growing but consumers are up",
+  "briefing": "14:10. Lag in the orders-sink consumer group has been growing for an hour. The pods show Running and none has restarted. The produce rate hasn't changed. (Fictional scenario)",
+  "evidence": [
+    {
+      "check": "Broker status",
+      "output": "3/3 brokers up, under-replicated partitions: 0",
+      "key": false
+    },
+    {
+      "check": "kafka-consumer-groups --describe --state",
+      "output": "GROUP         STATE                 #MEMBERS\norders-sink   PreparingRebalance    4   (repeats every few minutes)",
+      "key": true
+    },
+    {
+      "check": "Consumer logs",
+      "output": "consumer poll timeout has expired. This means the time between subsequent calls to poll() was longer than the configured max.poll.interval.ms\nMember ... sending LeaveGroup request to coordinator",
+      "key": true
+    },
+    {
+      "check": "Write time to the target database",
+      "output": "Batch insert p95: 40 s yesterday, 340 s today (batch = 5000 records)",
+      "key": true
+    },
+    {
+      "check": "Consumer settings",
+      "output": "max.poll.records=5000\nmax.poll.interval.ms=300000\nsession.timeout.ms=45000",
+      "key": false
+    },
+    {
+      "check": "Partition distribution of the topic",
+      "output": "12 partitions, messages evenly spread",
+      "key": false
+    }
+  ],
+  "causes": [
+    {
+      "text": "Slow writes to the target exceed the poll interval, so the group keeps rebalancing",
+      "why": "A batch takes 340 s and the limit is 300 s. The consumer leaves the group, can't commit its offsets, and the same records are processed again.",
+      "correct": true
+    },
+    {
+      "text": "One of the brokers is down",
+      "why": "All three brokers are up and no partition is under-replicated.",
+      "correct": false
+    },
+    {
+      "text": "There aren't enough partitions",
+      "why": "Throughput was sufficient until yesterday, and the produce rate hasn't grown.",
+      "correct": false
+    },
+    {
+      "text": "The consumer can't send heartbeats",
+      "why": "The log points to the poll interval, not heartbeats. Heartbeats come from a separate thread.",
+      "correct": false
+    }
+  ],
+  "actions": [
+    {
+      "text": "Lower max.poll.records to stabilize the group, then investigate the slow target",
+      "why": "A smaller batch finishes within the limit and gets committed. The real cause is at the target, so the investigation has to continue there.",
+      "correct": true
+    },
+    {
+      "text": "Scale the consumer pods from 4 to 24",
+      "why": "There are 12 partitions, so the extra pods sit idle, and more write load may slow the target further.",
+      "correct": false
+    },
+    {
+      "text": "Reset the offsets to the end",
+      "why": "Unprocessed orders would be skipped, which means data loss.",
+      "correct": false
+    },
+    {
+      "text": "Increase session.timeout.ms",
+      "why": "That isn't the limit being hit; max.poll.interval.ms is.",
+      "correct": false
+    }
+  ],
+  "explanation": "A consumer is watched by two separate limits: session.timeout.ms for heartbeats and max.poll.interval.ms for processing time. A running pod isn't necessarily making progress. Idempotent processing matters too, because uncommitted records are delivered again."
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kalfayolu"
+version = "0.1.0"
+description = "Short, AI-free practice generated from the code your agents wrote, graded by your own tests"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+kalfayolu = "kalfayolu.cli:main"
+
+[tool.setuptools]
+packages = ["kalfayolu", "kalfayolu.labs.en", "kalfayolu.labs.tr"]
+package-data = { "kalfayolu.labs.en" = ["*.json"], "kalfayolu.labs.tr" = ["*.json"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

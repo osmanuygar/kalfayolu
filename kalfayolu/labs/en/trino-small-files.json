@@ -1,0 +1,82 @@
+{
+  "id": "trino-small-files",
+  "title": "Trino: the same query gets slower every week",
+  "briefing": "A daily report on the events table (Iceberg, S3) took 25 seconds a month ago and now takes 6 minutes. The query text and the amount of data read are almost the same. (Fictional scenario)",
+  "evidence": [
+    {
+      "check": "Cluster status",
+      "output": "12/12 workers active, query queue empty, memory 40%",
+      "key": false
+    },
+    {
+      "check": "EXPLAIN ANALYZE summary",
+      "output": "Input: 310 million rows, 7.4 GB\nSplits: 188,402\nPartition filter applied: event_date, single day",
+      "key": true
+    },
+    {
+      "check": "\"events$files\" summary (same day)",
+      "output": "file count: 188,391\naverage size: 41 KB",
+      "key": true
+    },
+    {
+      "check": "Settings of the writing job",
+      "output": "Streaming sink: commit interval changed from 5 min to 10 s, 25 days ago",
+      "key": true
+    },
+    {
+      "check": "Metastore latency",
+      "output": "p95 35 ms, unchanged",
+      "key": false
+    },
+    {
+      "check": "S3 error rate",
+      "output": "no 5xx, no 503 SlowDown",
+      "key": false
+    }
+  ],
+  "causes": [
+    {
+      "text": "There are too many small files; the time goes to opening files, not reading data",
+      "why": "7.4 GB is split across 188 thousand files. Every file means another request and another split.",
+      "correct": true
+    },
+    {
+      "text": "The partition filter isn't working, so the whole table is read",
+      "why": "The plan shows that the filter is applied and a single day is read.",
+      "correct": false
+    },
+    {
+      "text": "There aren't enough workers",
+      "why": "The queue is empty, memory is at 40% and all workers are active.",
+      "correct": false
+    },
+    {
+      "text": "S3 is throttling requests",
+      "why": "There are no 503 SlowDown errors.",
+      "correct": false
+    }
+  ],
+  "actions": [
+    {
+      "text": "Compact the files with EXECUTE optimize and lengthen the sink's commit interval again",
+      "why": "The first fixes the backlog, the second fixes its source. With only one of them, the problem comes back.",
+      "correct": true
+    },
+    {
+      "text": "Double the number of workers",
+      "why": "It eases the symptom a little and costs more, while the file count keeps growing.",
+      "correct": false
+    },
+    {
+      "text": "Raise the query timeout",
+      "why": "That only accepts the slowness.",
+      "correct": false
+    },
+    {
+      "text": "Partition the table by hour",
+      "why": "It risks splitting the files even further, and it isn't the cause.",
+      "correct": false
+    }
+  ],
+  "explanation": "If the time grows while the bytes read stay the same, look at the number of files and splits. Tables written by streaming jobs trade commit interval against file size, which is why they need regular compaction."
+}

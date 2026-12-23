@@ -1,0 +1,82 @@
+{
+  "id": "clickhouse-stuck-mutation",
+  "title": "ClickHouse: updates are not being applied",
+  "briefing": "09:40. The reporting team says last night's ALTER TABLE ... UPDATE is not visible in the events table. Two new mutations submitted this morning haven't finished either. SELECT queries work normally. (Fictional scenario)",
+  "evidence": [
+    {
+      "check": "Check disk usage",
+      "output": "/var/lib/clickhouse  61% used, 3.1 TB free",
+      "key": false
+    },
+    {
+      "check": "system.mutations (is_done = 0)",
+      "output": "mutation_id         command                                      parts_to_do\nmutation_8812.txt   UPDATE price = toUInt32(price_raw) WHERE 1   214\nmutation_8840.txt   DELETE WHERE status = 'test'                 611\nmutation_8841.txt   UPDATE city = trim(city) WHERE 1             611",
+      "key": true
+    },
+    {
+      "check": "latest_fail_reason and latest_failed_part",
+      "output": "mutation_8812.txt | 20261201_44_44_0 | Code: 6. DB::Exception: Cannot parse string 'N/A' as UInt32",
+      "key": true
+    },
+    {
+      "check": "Active merges (system.merges)",
+      "output": "3 merges running, progressing normally, longest 42 s",
+      "key": false
+    },
+    {
+      "check": "Replication queue (system.replication_queue)",
+      "output": "num_tries keeps rising on MUTATE_PART entries (highest 1903); no backlog of GET_PART or MERGE_PARTS entries",
+      "key": false
+    },
+    {
+      "check": "CPU and memory",
+      "output": "CPU 34%, memory 48%, no notable change in the last 24 hours",
+      "key": false
+    }
+  ],
+  "causes": [
+    {
+      "text": "The first mutation keeps failing and holds back the ones behind it",
+      "why": "8812 can't convert 'N/A' to a number, so it fails on the same part again and again. Later mutations can't skip past it on those parts.",
+      "correct": true
+    },
+    {
+      "text": "The merge pool is full, so mutations never get a turn",
+      "why": "Only 3 merges are running, and they progress quickly.",
+      "correct": false
+    },
+    {
+      "text": "There is no disk space to write new parts",
+      "why": "3.1 TB is free.",
+      "correct": false
+    },
+    {
+      "text": "The replicas have lost connection to each other",
+      "why": "GET_PART entries aren't piling up; only MUTATE_PART is affected.",
+      "correct": false
+    }
+  ],
+  "actions": [
+    {
+      "text": "Stop 8812 with KILL MUTATION, fix the expression so it handles bad values, then resubmit it",
+      "why": "This removes the blockage so the rest can proceed. toUInt32OrNull and toUInt32OrZero are options; which one is right depends on the business rule. A killed mutation may already have changed some parts, so check that too.",
+      "correct": true
+    },
+    {
+      "text": "Restart the ClickHouse server",
+      "why": "Mutations are persistent; it would resume with the same error.",
+      "correct": false
+    },
+    {
+      "text": "Increase background_pool_size",
+      "why": "This is a data conversion error, not a lack of resources.",
+      "correct": false
+    },
+    {
+      "text": "Submit the same UPDATE again",
+      "why": "It adds another mutation that fails the same way.",
+      "correct": false
+    }
+  ],
+  "explanation": "Mutations are applied part by part in the background, in the order they were submitted. If one fails permanently, those behind it wait. Look first at latest_fail_reason in system.mutations. Trying the conversion in a SELECT before a large UPDATE prevents this incident."
+}

@@ -1,0 +1,82 @@
+{
+  "id": "trino-small-files",
+  "title": "Trino: aynı sorgu her hafta daha yavaş",
+  "briefing": "events tablosundaki (Iceberg, S3) günlük rapor bir ay önce 25 saniye sürüyordu, şimdi 6 dakika. Sorgu metni ve okunan veri miktarı neredeyse aynı. (Kurgusal senaryo)",
+  "evidence": [
+    {
+      "check": "Cluster durumu",
+      "output": "12/12 worker aktif, sorgu kuyruğu boş, bellek %40",
+      "key": false
+    },
+    {
+      "check": "EXPLAIN ANALYZE özeti",
+      "output": "Input: 310 milyon satır, 7.4 GB\nSplits: 188.402\nPartition filtresi uygulanıyor: event_date tek gün",
+      "key": true
+    },
+    {
+      "check": "\"events$files\" özeti (aynı gün)",
+      "output": "dosya sayısı: 188.391\nortalama boyut: 41 KB",
+      "key": true
+    },
+    {
+      "check": "Yazan job'ın ayarı",
+      "output": "Streaming sink: commit aralığı 5 dk iken 25 gün önce 10 sn yapılmış",
+      "key": true
+    },
+    {
+      "check": "Metastore gecikmesi",
+      "output": "p95 35 ms, değişmemiş",
+      "key": false
+    },
+    {
+      "check": "S3 hata oranı",
+      "output": "5xx yok, 503 SlowDown yok",
+      "key": false
+    }
+  ],
+  "causes": [
+    {
+      "text": "Çok sayıda küçük dosya oluşmuş; süre veri okumaya değil dosya açmaya gidiyor",
+      "why": "7.4 GB veri 188 bin dosyaya bölünmüş. Her dosya ayrı istek ve ayrı split demek.",
+      "correct": true
+    },
+    {
+      "text": "Partition filtresi çalışmıyor, tüm tablo okunuyor",
+      "why": "Plan filtrenin uygulandığını ve tek günün okunduğunu gösteriyor.",
+      "correct": false
+    },
+    {
+      "text": "Worker sayısı yetersiz",
+      "why": "Kuyruk boş, bellek %40, tüm worker'lar aktif.",
+      "correct": false
+    },
+    {
+      "text": "S3 istekleri kısıtlıyor (throttling)",
+      "why": "503 SlowDown kaydı yok.",
+      "correct": false
+    }
+  ],
+  "actions": [
+    {
+      "text": "Dosyaları EXECUTE optimize ile birleştir ve sink'in commit aralığını yeniden uzat",
+      "why": "Birincisi birikmiş sorunu, ikincisi kaynağını çözer. Biri eksik kalırsa sorun geri gelir.",
+      "correct": true
+    },
+    {
+      "text": "Worker sayısını iki katına çıkar",
+      "why": "Belirtiyi biraz hafifletir, maliyeti artırır; dosya sayısı büyümeye devam eder.",
+      "correct": false
+    },
+    {
+      "text": "Sorgunun zaman aşımını uzat",
+      "why": "Yalnızca yavaşlığı kabul etmek olur.",
+      "correct": false
+    },
+    {
+      "text": "Tabloyu saatlik partition'a böl",
+      "why": "Dosyaları daha da küçük parçalara ayırma riski var, neden bu değil.",
+      "correct": false
+    }
+  ],
+  "explanation": "Okunan bayt sabitken süre artıyorsa dosya ve split sayısına bak. Akışla yazılan tablolarda commit aralığı ile dosya boyutu arasında bir denge vardır; düzenli compaction bu yüzden gerekir."
+}

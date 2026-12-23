@@ -1,0 +1,82 @@
+{
+  "id": "kafka-rebalance-loop",
+  "title": "Kafka: lag büyüyor, consumer'lar ayakta",
+  "briefing": "Saat 14:10. orders-sink consumer group'unda lag bir saattir artıyor. Pod'lar Running görünüyor, yeniden başlayan yok. Üretilen mesaj hızı değişmedi. (Kurgusal senaryo)",
+  "evidence": [
+    {
+      "check": "Broker durumu",
+      "output": "3/3 broker ayakta, under-replicated partition: 0",
+      "key": false
+    },
+    {
+      "check": "kafka-consumer-groups --describe --state",
+      "output": "GROUP         STATE                 #MEMBERS\norders-sink   PreparingRebalance    4   (birkaç dakikada bir tekrar ediyor)",
+      "key": true
+    },
+    {
+      "check": "Consumer logları",
+      "output": "consumer poll timeout has expired. This means the time between subsequent calls to poll() was longer than the configured max.poll.interval.ms\nMember ... sending LeaveGroup request to coordinator",
+      "key": true
+    },
+    {
+      "check": "Hedef veritabanı yazma süresi",
+      "output": "Batch insert p95: dün 40 sn, bugün 340 sn (batch = 5000 kayıt)",
+      "key": true
+    },
+    {
+      "check": "Consumer ayarları",
+      "output": "max.poll.records=5000\nmax.poll.interval.ms=300000\nsession.timeout.ms=45000",
+      "key": false
+    },
+    {
+      "check": "Topic partition dağılımı",
+      "output": "12 partition, mesajlar dengeli dağılmış",
+      "key": false
+    }
+  ],
+  "causes": [
+    {
+      "text": "Hedefe yazma yavaşladığı için poll aralığı aşılıyor, grup sürekli rebalance oluyor",
+      "why": "Batch 340 sn sürüyor, sınır 300 sn. Consumer gruptan çıkıyor, offset commit edemiyor ve aynı kayıtlar yeniden işleniyor.",
+      "correct": true
+    },
+    {
+      "text": "Broker'lardan biri düştü",
+      "why": "Üç broker da ayakta, eksik replika yok.",
+      "correct": false
+    },
+    {
+      "text": "Partition sayısı yetersiz",
+      "why": "Hız düne kadar yetiyordu, üretim de artmadı.",
+      "correct": false
+    },
+    {
+      "text": "Consumer heartbeat gönderemiyor",
+      "why": "Log, heartbeat'i değil poll aralığını gösteriyor. Heartbeat ayrı bir thread'den gider.",
+      "correct": false
+    }
+  ],
+  "actions": [
+    {
+      "text": "max.poll.records değerini düşürüp grubu dengeye getir, ardından hedefteki yavaşlığı araştır",
+      "why": "Küçük batch süre sınırının altında biter ve commit edilir. Asıl neden hedefte olduğu için araştırma orada sürmeli.",
+      "correct": true
+    },
+    {
+      "text": "Consumer pod sayısını 4'ten 24'e çıkar",
+      "why": "12 partition var, fazlası boşta kalır; ek yazma yükü hedefi daha da yavaşlatabilir.",
+      "correct": false
+    },
+    {
+      "text": "Offset'leri sona al",
+      "why": "İşlenmemiş siparişler atlanır, yani veri kaybı olur.",
+      "correct": false
+    },
+    {
+      "text": "session.timeout.ms değerini artır",
+      "why": "Tetiklenen sınır bu değil, max.poll.interval.ms.",
+      "correct": false
+    }
+  ],
+  "explanation": "Consumer iki ayrı sınırla izlenir: heartbeat için session.timeout.ms, işleme süresi için max.poll.interval.ms. Pod'un ayakta olması ilerlediği anlamına gelmez. İşlemin tekrar edilebilir (idempotent) olması da önemli, çünkü commit edilmeyen kayıtlar yeniden gelir."
+}
