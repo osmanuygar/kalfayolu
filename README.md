@@ -34,16 +34,21 @@ Output is in English by default. For Turkish output and labs: `export KALFAYOLU_
 ## Install
 
 ```bash
-git clone https://github.com/osmanuygar/kalfayolu
-pipx install ./kalfayolu
+pipx install git+https://github.com/osmanuygar/kalfayolu
+kalfayolu install     # Claude Code: adds the hook and registers the MCP server
 ```
+
+`kalfayolu install` leaves your other settings alone, backs up `settings.json` the first time it changes it,
+and is safe to run again. `--dry-run` shows what it would change; `--no-hook` / `--no-mcp` skip a part. Without
+the `claude` command it prints the MCP settings to paste into other clients. `kalfayolu uninstall` removes both
+again (`--purge` also deletes your data).
 
 ## Collecting code
 
 Pick one or more; they all feed the same pool.
 
 **MCP (any MCP client, in the background).** The server tells the agent to send every Python function it writes
-to `kalfayolu_capture`:
+to `kalfayolu_capture`. `kalfayolu install` registers it with Claude Code; by hand:
 
 ```bash
 claude mcp add kalfayolu -s user -- kalfayolu mcp
@@ -51,7 +56,8 @@ claude mcp add kalfayolu -s user -- kalfayolu mcp
 
 For other clients, add a stdio server with the command `kalfayolu mcp`.
 
-**Claude Code hook (no agent cooperation needed).** In `~/.claude/settings.json`:
+**Claude Code hook (no agent cooperation needed).** `kalfayolu install` adds it; by hand, in
+`~/.claude/settings.json`:
 
 ```json
 {"hooks": {"PostToolUse": [{"matcher": "Write|Edit|MultiEdit|Bash",
@@ -88,6 +94,8 @@ kalfayolu add utils.py --name utils  # a file; the same --name updates it later
 | `kalfayolu lab [id]` | Practice incident analysis |
 | `kalfayolu report` | Skill map, confidence gap and functions that can't be graded |
 | `kalfayolu status --quiet` | One line when something is due (put it in your shell prompt) |
+| `kalfayolu install` / `uninstall` | Connect to Claude Code (hook + MCP server), or disconnect |
+| `kalfayolu clean` | Delete folders of closed exercises and old backups |
 
 Functions come back after 1, 3, 7, 16, 35 and 90 days, with a different kind of bug when one is available.
 
