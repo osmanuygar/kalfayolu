@@ -218,6 +218,10 @@ def start(db, kind=None, hard=False, probe=False):
               f"Ölçüm için hazır konu yok (konular {PROBE_AFTER} gün eskimeli).") if probe
             else t("Nothing left for today. Add code your AI wrote with 'kalfayolu add', or try 'kalfayolu lab'.",
                    "Bugünlük konu yok. AI'ın yazdığı kodu 'kalfayolu add' ile ekle ya da 'kalfayolu lab' dene."))
+    try:  # decide about the sandbox once, so a missing one doesn't mark every function as ungradable
+        oracle.sandbox()
+    except oracle.OracleError as e:
+        raise KalfaYoluError(str(e))
     budget, skipped = [MAX_RUNS], []
     for unit in units:
         if budget[0] <= 0:
@@ -279,7 +283,10 @@ def check(db, ex):
         return True, ""
     unit = db.execute("SELECT * FROM units WHERE id=?", (ex["unit_id"],)).fetchone()
     inputs = json.loads(unit["inputs"])
-    expected = oracle.run(ex["original"], ex["func"], inputs)
+    try:
+        expected = oracle.run(ex["original"], ex["func"], inputs)
+    except oracle.OracleError as e:
+        raise KalfaYoluError(str(e))
     try:
         got = oracle.run(mine, ex["func"], inputs)
     except oracle.OracleError as e:

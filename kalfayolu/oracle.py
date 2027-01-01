@@ -45,9 +45,21 @@ RUNTIME_EXTRA = {
     "token", "tokenize", "linecache", "ast", "collections.abc", "sre_compile", "sre_parse", "sre_constants",
     "encodings", "codecs", "stringprep", "numbers", "string", "keyword", "functools", "operator", "enum",
 }
+# Private C accelerators of the allowed modules. Only these "_" modules may load at runtime: a blanket "_*"
+# rule let code reach _ctypes, _posixsubprocess or _winapi (process creation on Windows).
+RUNTIME_PRIVATE = {
+    "_strptime", "_locale", "_decimal", "_pydecimal", "_datetime", "_pydatetime", "_json", "_statistics",
+    "_uuid", "_random", "_sha1", "_sha2", "_sha3", "_md5", "_blake2", "_hashlib", "_bisect", "_heapq",
+    "_struct", "_contextvars", "_string", "_weakrefset", "_collections_abc", "_py_abc", "_markupbase",
+    "_colorize", "_opcode", "_opcode_metadata", "_tokenize", "_sre", "_functools", "_operator",
+    "_collections", "_abc", "_typing", "_warnings", "_codecs", "_stat",
+}
 FORBIDDEN_NAMES = {
     "open", "exec", "eval", "compile", "__import__", "input", "breakpoint", "help", "getattr", "setattr",
     "delattr", "globals", "locals", "vars", "__builtins__", "__loader__", "__spec__", "memoryview", "exit", "quit",
+    # indirect reflection and eval: attrgetter("__globals__"), get_type_hints() evaluates string annotations
+    "attrgetter", "methodcaller", "get_type_hints", "get_annotations", "ForwardRef", "evaluate_forward_ref",
+    "_eval_type", "_type_check",
 }
 FORBIDDEN_ATTRS = {
     "__class__", "__bases__", "__base__", "__mro__", "__subclasses__", "__globals__", "__builtins__", "__code__",
@@ -55,7 +67,12 @@ FORBIDDEN_ATTRS = {
     "__reduce__", "__reduce_ex__", "__traceback__", "__wrapped__", "f_globals", "f_locals", "f_back",
     "f_builtins", "f_code", "gi_frame", "gi_code", "cr_frame", "ag_frame", "tb_frame", "co_code", "mro",
     "system", "popen", "remove", "unlink", "rmtree", "write_text", "write_bytes", "environ", "getenv",
-}
+    # reaching other modules through an allowed one: shlex.sys.modules, random._os, ...
+    "sys", "_sys", "os", "_os", "modules", "importlib", "import_module", "builtins", "_builtins",
+    "subprocess", "_posixsubprocess", "_winapi", "ctypes", "_ctypes", "posix", "nt", "_io", "_thread",
+} | FORBIDDEN_NAMES
+DUNDER_IN_TEXT = re.compile(r"__(" + "|".join(sorted(x.strip("_") for x in FORBIDDEN_ATTRS if x.startswith("__")))
+                            + r")__")
 
 HARNESS = r"""
 import ast, copy, inspect, itertools, json, os, re, signal, sys
@@ -115,12 +132,13 @@ BLOCK = ("os.", "subprocess.", "socket.", "shutil.", "ctypes.", "pty.", "urllib.
          "smtplib.", "poplib.", "imaplib.", "nntplib.", "telnetlib.", "webbrowser.", "sqlite3.", "winreg.",
          "msvcrt.", "fcntl.", "mmap.", "glob.", "pathlib.", "tempfile.", "syslog.", "resource.", "signal.",
          "sys.addaudithook", "sys.setprofile", "sys.settrace", "pickle.", "shelve.", "builtins.input",
-         "_posixsubprocess", "cpython.remote_debugger", "sys.remote_exec")
+         "_posixsubprocess", "_winapi.", "_overlapped.", "_wmi.", "winsound.", "cpython.remote_debugger",
+         "sys.remote_exec")
 
 def audit(event, args):
     if event == "import":
         name = args[0] or ""
-        if name in allowed or name.split(".")[0] in allowed or name.startswith("_") or name.startswith("encodings"):
+        if name in allowed or name.split(".")[0] in allowed or name.startswith("encodings."):
             return
         raise PermissionError("import " + name)
     if event == "open":
@@ -226,12 +244,16 @@ def unusable(raw: bytes, func: str) -> str | None:
                 return f"not run: import {mod or '.'}"
             if mod == "os" and any(x.name != "path" for x in n.names):
                 return "not run: import os"
+            bad = next((x.name for x in n.names if x.name in FORBIDDEN_ATTRS or x.name == "*"), None)
+            if bad:
+                return f"not run: from {mod} import {bad}"
         elif isinstance(n, ast.Name) and n.id in FORBIDDEN_NAMES:
             return f"not run: {n.id}"
         elif isinstance(n, ast.Attribute) and n.attr in FORBIDDEN_ATTRS:
             return f"not run: .{n.attr}"
-        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and re.search(r"\{[^}]*\.__", n.value):
-            return "not run: format string reaches into internals"
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and (
+                re.search(r"\{[^}]*\.__", n.value) or DUNDER_IN_TEXT.search(n.value)):
+            return "not run: text names Python internals"
     return None
 
 
@@ -344,7 +366,8 @@ def _literal(node):
 
 # Where secrets live on macOS. Reading data from here is denied; Python and the work folder are re-allowed.
 MAC_PRIVATE = ["/Users", "/private/var", "/private/etc", "/private/tmp", "/Volumes", "/Library/Keychains",
-               "/Library/Application Support", "/opt/homebrew/etc", "/usr/local/etc", "/root", "/home"]
+               "/Library/Application Support", "/opt/homebrew/etc", "/usr/local/etc", "/opt/homebrew/var",
+               "/usr/local/var", "/root", "/home"]
 MAC_PUBLIC = ["/private/var/db/timezone", "/private/var/db/dyld", "/private/etc/localtime"]
 # What a Linux sandbox can see, read-only. Nothing else exists inside it (no /home, no /root, no /etc secrets).
 LINUX_RO = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc/ld.so.cache",
@@ -375,7 +398,9 @@ def _prefixes(py: str) -> tuple[str, ...]:
 
 
 def _sbpl(path: str) -> str:
-    return json.dumps(path)  # a quoted string with \ and \" escaped, which SBPL accepts
+    # Quoted, with \\ and \" escaped. Non-ASCII stays UTF-8: SBPL doesn't understand \\u escapes, and an
+    # escaped "ü" made the profile unusable, which silently turned the sandbox off for such paths.
+    return json.dumps(path, ensure_ascii=False)
 
 
 def _mac_profile(py: str, work: Path) -> str:
@@ -451,6 +476,12 @@ def sandbox() -> str | None:
         kind = "bwrap"
     if kind and _probe(kind, python()):
         return kind
+    if sandbox_mode() == "auto" and not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        # No OS sandbox and no resource limits here (Windows): the audit hook would be the last line.
+        raise OracleError(t("there is no OS sandbox on this system, so AI code is not run. To run it anyway, "
+                            "with only Python-level protection: set KALFAYOLU_SANDBOX=off",
+                            "bu sistemde işletim sistemi sandbox'ı yok, bu yüzden AI kodu çalıştırılmıyor. Yine de "
+                            "yalnızca Python düzeyinde korumayla çalıştırmak için: KALFAYOLU_SANDBOX=off"))
     if sandbox_mode() == "required":
         raise OracleError(t("no working OS sandbox (install bubblewrap on Linux, or set KALFAYOLU_SANDBOX=auto)",
                             "çalışan bir işletim sistemi sandbox'ı yok (Linux'ta bubblewrap kur ya da "
@@ -477,7 +508,7 @@ def run(raw: bytes, func: str, inputs: list[str]) -> list:
         (d / "harness.py").write_text(HARNESS, "utf-8")
         (d / "target.py").write_bytes(raw)
         (d / "inputs.json").write_text(json.dumps(inputs), "utf-8")
-        (d / "allowed.json").write_text(json.dumps(sorted(ALLOWED_IMPORTS | RUNTIME_EXTRA)), "utf-8")
+        (d / "allowed.json").write_text(json.dumps(sorted(ALLOWED_IMPORTS | RUNTIME_EXTRA | RUNTIME_PRIVATE)), "utf-8")
         try:
             argv = [python(), "-s", "-B", str(d / "harness.py"), str(d / "target.py"), func,
                     str(d / "inputs.json"), str(d / "allowed.json")]

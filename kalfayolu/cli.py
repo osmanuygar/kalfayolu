@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import engine, labs, mcp, mutate, setups, store
+from . import engine, labs, mcp, mutate, oracle, setups, store
 from .engine import KalfaYoluError
 from .i18n import t
 
@@ -123,6 +123,15 @@ def cmd_hook(db, a):
 def cmd_next(db, a):
     if not engine.active(db):
         print(t("Preparing an exercise...", "Egzersiz hazırlanıyor..."))
+        try:
+            kind = oracle.sandbox()
+        except oracle.OracleError:
+            kind = "?"  # start() explains
+        if kind is None and oracle.sandbox_mode() != "off":
+            print(t("Warning: no working OS sandbox, AI code runs with Python-level protection only. "
+                    "On Linux install bubblewrap; details: kalfayolu report",
+                    "Uyarı: çalışan bir işletim sistemi sandbox'ı yok, AI kodu yalnızca Python düzeyinde "
+                    "korumayla çalışıyor. Linux'ta bubblewrap kur; ayrıntı: kalfayolu report"))
         ex, skipped = engine.start(db, a.kind, a.hard, a.probe)
         if skipped:
             print(t("Note: I can't grade these functions: ",

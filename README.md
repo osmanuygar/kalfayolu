@@ -109,14 +109,19 @@ in four layers:
 
 1. **Static check before anything runs.** Only pure standard-library modules may be imported (`math`, `re`,
    `json`, `datetime`, `decimal`, `dataclasses`, `collections`, `os.path`...). Reflection is refused: `getattr`,
-   `eval`, `exec`, `open`, `__class__`, `__subclasses__`, `__globals__` and similar. Functions that don't pass are
+   `eval`, `exec`, `open`, `__class__`, `__subclasses__`, `__globals__` and similar, indirect forms such as
+   `operator.attrgetter` and `typing.get_type_hints` (which evaluates text), reaching other modules through an
+   allowed one (`shlex.sys`, `random._os`), and text that names Python internals. Functions that don't pass are
    listed in `kalfayolu report` and never run.
 2. **A locked-down process.** Each run is a fresh Python process with a [runtime audit hook](https://peps.python.org/pep-0578/)
    that refuses file writes, reading files outside Python's own library, network, subprocesses and other
-   side effects, even if something slipped past the static check.
+   side effects, even if something slipped past the static check. Only the allowed modules and a short list of
+   their pure C helpers can be imported while the code runs, so low-level modules such as `_ctypes`,
+   `_posixsubprocess` or `_winapi` stay out of reach.
 3. **An operating-system sandbox.** The kernel enforces this layer, so it holds even if both Python-level
    checks were bypassed. On macOS, `sandbox-exec` denies network, running other programs, writing files and
-   reading your home folder, `/private/var`, `/private/etc` and other private places; only Python and the
+   reading your home folder, `/private/var`, `/private/etc`, Homebrew's data (`/opt/homebrew/var`) and other
+   private places; only Python and the
    temporary work folder can be read. On Linux, [bubblewrap](https://github.com/containers/bubblewrap)
    (`apt install bubblewrap`) runs the code with no network and an almost empty filesystem: just Python, the
    system libraries and the work folder, read-only. Your home folder, `/root` and `/etc` simply don't exist
@@ -126,7 +131,8 @@ in four layers:
    Before first use the sandbox tests itself (Python must start, and a file outside the work folder must be
    unreadable). `kalfayolu report` shows which one is active. `KALFAYOLU_SANDBOX=auto` (default) uses one when
    it works and falls back to the other layers otherwise; `required` refuses to run AI code without one;
-   `off` turns it off. Windows has no OS sandbox here yet.
+   `off` turns it off. If the sandbox stops working, `kalfayolu next` warns you. Windows has no OS sandbox
+   (and no resource limits) here yet, so AI code is not run there unless you set `KALFAYOLU_SANDBOX=off`.
 4. **No secrets to read.** The process gets an empty environment (no tokens, keys or `HOME`), a temporary
    working folder, a time limit per call and per run, and on Unix resource limits (CPU, no file writes, no new
    processes, memory where the OS supports it). The code's own output is discarded, so it can't fake a result.
