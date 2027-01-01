@@ -244,6 +244,14 @@ pip install -e . pytest mcp
 python -m pytest
 ```
 
+CI ayrıca lint ve tip denetimi yapar; push etmeden önce bunları da çalıştır:
+
+```bash
+pip install ruff==0.17.8 mypy==2.5.0
+ruff check .
+mypy
+```
+
 ## Lisans
 
 [MIT](LICENSE)

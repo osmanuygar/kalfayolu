@@ -230,6 +230,14 @@ pip install -e . pytest mcp
 python -m pytest
 ```
 
+CI also runs the linter and the type checker; run them before you push:
+
+```bash
+pip install ruff==0.17.8 mypy==2.5.0
+ruff check .
+mypy
+```
+
 ## License
 
 [MIT](LICENSE)

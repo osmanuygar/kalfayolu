@@ -57,7 +57,7 @@ def capture(db, source, origin=None, examples=None, only=None) -> list[str]:
     for name, fn in funcs.items():
         if "." in name or (only is not None and name not in only):
             continue  # methods need an instance; only top-level functions
-        if fn.end_lineno - fn.lineno < MIN_LINES:
+        if (fn.end_lineno or 0) - fn.lineno < MIN_LINES:
             continue
         given = examples.get(name)
         given = [e for e in given if isinstance(e, str) and len(e) <= MAX_EXAMPLE_LEN] if isinstance(given, list) else []
@@ -234,7 +234,7 @@ def start(db, kind=None, hard=False, probe=False):
     try:  # decide about the sandbox once, so a missing one doesn't mark every function as ungradable
         oracle.sandbox()
     except oracle.OracleError as e:
-        raise KalfaYoluError(str(e))
+        raise KalfaYoluError(str(e)) from e
     budget, skipped = [MAX_RUNS], []
     for unit in units:
         if budget[0] <= 0:
@@ -299,7 +299,7 @@ def check(db, ex):
     try:
         expected = oracle.run(ex["original"], ex["func"], inputs)
     except oracle.OracleError as e:
-        raise KalfaYoluError(str(e))
+        raise KalfaYoluError(str(e)) from e
     try:
         got = oracle.run(mine, ex["func"], inputs)
     except oracle.OracleError as e:
@@ -356,13 +356,13 @@ def report(db):
         s[1] += 1
     labs = db.execute("SELECT * FROM lab_runs").fetchall()
     if labs:
-        skills["incident"] = [sum(bool(l["cause_ok"] and l["action_ok"]) for l in labs), len(labs)]
+        skills["incident"] = [sum(bool(x["cause_ok"] and x["action_ok"]) for x in labs), len(labs)]
     runs = db.execute("SELECT * FROM setup_runs").fetchall()
     if runs:
         skills["setup"] = [sum(r["correct"] == r["total"] for r in runs), len(runs)]
     conf = [(r["confidence"], r["result"] == "solo") for r in rows if r["confidence"] is not None]
-    conf += [(l["confidence"], bool(l["cause_ok"] and l["action_ok"])) for l in labs
-             if l["confidence"] is not None]
+    conf += [(x["confidence"], bool(x["cause_ok"] and x["action_ok"])) for x in labs
+             if x["confidence"] is not None]
     conf += [(r["confidence"], r["correct"] == r["total"]) for r in runs if r["confidence"] is not None]
     probe = {c: tuple(db.execute(
         "SELECT COUNT(*),COALESCE(SUM(e.result='solo'),0) FROM exercises e JOIN units u ON u.id=e.unit_id "
@@ -388,7 +388,9 @@ def _sandbox_name():
 
 def counts(db):
     now = time.time()
-    q = lambda s, *a: db.execute(s, a).fetchone()[0]
+    def q(sql, *args):
+        return db.execute(sql, args).fetchone()[0]
+
     return {"due": q("SELECT COUNT(*) FROM units WHERE control=0 AND unchecked IS NULL AND due_at<=?", now),
             "new": q("SELECT COUNT(*) FROM units WHERE control=0 AND unchecked IS NULL AND due_at IS NULL"),
             "setups": setups.due_count(db),
