@@ -488,6 +488,17 @@ def test_terminal_escapes_are_removed(capsys):
     assert out.stream.getvalue() == "ok red evilX\n"
 
 
+def test_output_never_crashes_on_a_non_utf8_console(monkeypatch, capsys):
+    import io
+    from kalfayolu import cli
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    monkeypatch.setenv("KALFAYOLU_LANG", "tr")
+    assert cli.main(["status"]) == 0  # "ş"/"ı" can't be encoded in cp1252
+    sys.stdout.flush()
+    assert b"Kalfa Yolu" in raw.getvalue()
+
+
 def test_oversized_input_is_ignored(env):
     db, _ = env
     assert engine.capture(db, "def f(a):\n" + "    a = a + 1\n" * 30_000 + "    return a\n") == []
