@@ -111,14 +111,19 @@ kilitlenir:
 
 1. **Çalıştırmadan önce statik kontrol.** Yalnızca saf standart kütüphane modülleri import edilebilir (`math`,
    `re`, `json`, `datetime`, `decimal`, `dataclasses`, `collections`, `os.path`...). Yansıma (reflection)
-   reddedilir: `getattr`, `eval`, `exec`, `open`, `__class__`, `__subclasses__`, `__globals__` ve benzerleri.
-   Kontrolden geçemeyen fonksiyonlar `kalfayolu report` içinde listelenir ve hiç çalıştırılmaz.
+   reddedilir: `getattr`, `eval`, `exec`, `open`, `__class__`, `__subclasses__`, `__globals__` ve benzerleri;
+   `operator.attrgetter` ve `typing.get_type_hints` (metni çalıştırır) gibi dolaylı yollar; izinli bir modülün
+   üzerinden başka modüllere uzanmak (`shlex.sys`, `random._os`); ve Python'un iç yapılarının adını geçiren
+   metinler. Kontrolden geçemeyen fonksiyonlar `kalfayolu report` içinde listelenir ve hiç çalıştırılmaz.
 2. **Kilitli süreç.** Her çalıştırma, [çalışma anı audit hook'u](https://peps.python.org/pep-0578/) olan yeni
    bir Python sürecidir. Statik kontrolden bir şey kaçsa bile dosyaya yazmayı, Python'un kendi kütüphanesi
-   dışında dosya okumayı, ağı, alt süreçleri ve diğer yan etkileri reddeder.
+   dışında dosya okumayı, ağı, alt süreçleri ve diğer yan etkileri reddeder. Kod çalışırken yalnızca izinli
+   modüller ve onların saf C yardımcılarından oluşan kısa bir liste yüklenebilir; böylece `_ctypes`,
+   `_posixsubprocess` ya da `_winapi` gibi alt düzey modüllere ulaşılamaz.
 3. **İşletim sistemi sandbox'ı.** Bu katmanı çekirdek uygular; Python düzeyindeki iki kontrol de atlatılsa
    bile ayakta kalır. macOS'ta `sandbox-exec` ağı, başka program çalıştırmayı, dosyaya yazmayı ve ev dizinini,
-   `/private/var`, `/private/etc` ve diğer özel yerleri okumayı engeller; yalnızca Python ve geçici çalışma
+   `/private/var`, `/private/etc`, Homebrew'un verilerini (`/opt/homebrew/var`) ve diğer özel yerleri okumayı
+   engeller; yalnızca Python ve geçici çalışma
    klasörü okunabilir. Linux'ta [bubblewrap](https://github.com/containers/bubblewrap)
    (`apt install bubblewrap`) kodu ağ olmadan ve neredeyse boş bir dosya sisteminde çalıştırır: yalnızca
    Python, sistem kütüphaneleri ve çalışma klasörü, salt okunur. Ev dizinin, `/root` ve `/etc` içeride hiç
@@ -128,7 +133,9 @@ kilitlenir:
    Sandbox ilk kullanımdan önce kendini sınar (Python açılmalı ve çalışma klasörü dışındaki bir dosya
    okunamamalı). Hangisinin etkin olduğunu `kalfayolu report` gösterir. `KALFAYOLU_SANDBOX=auto` (varsayılan)
    çalışıyorsa sandbox'ı kullanır, çalışmıyorsa diğer katmanlarla devam eder; `required` sandbox olmadan AI
-   kodunu çalıştırmayı reddeder; `off` sandbox'ı kapatır. Windows'ta henüz işletim sistemi sandbox'ı yok.
+   kodunu çalıştırmayı reddeder; `off` sandbox'ı kapatır. Sandbox çalışmaz hale gelirse `kalfayolu next` seni
+   uyarır. Windows'ta henüz işletim sistemi sandbox'ı (ve kaynak limitleri) yok; bu yüzden orada
+   `KALFAYOLU_SANDBOX=off` ayarlamadıkça AI kodu çalıştırılmaz.
 4. **Okunacak sır yok.** Süreç boş bir ortamla başlar (token, anahtar ya da `HOME` yok). Geçici bir çalışma
    klasörü, çağrı ve çalıştırma başına zaman sınırı, Unix'te de kaynak limitleri (CPU, dosya yazma yok, yeni
    süreç yok, işletim sistemi destekliyorsa bellek) uygulanır. Kodun kendi çıktısı atılır, böylece sahte sonuç

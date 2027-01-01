@@ -301,6 +301,14 @@ ESCAPES = [
     ("import os.path binds os", 'import os.path\ndef f(n: int):\n    return n\n'),
     ("relative", 'from . import x\ndef f(n: int):\n    return n\n'),
     ("builtins", 'def f(n: int):\n    return __builtins__\n'),
+    ("attrgetter", 'import operator\ndef f(n: int):\n    return operator.attrgetter("x")(n)\n'),
+    ("from operator import attrgetter", 'from operator import attrgetter\ndef f(n: int):\n    return n\n'),
+    ("get_type_hints eval", 'import typing\ndef g(x: "1"):\n    pass\ndef f(n: int):\n    return typing.get_type_hints(g)\n'),
+    ("dunder in a string", 'def f(n: int):\n    return "__globals__"\n'),
+    ("module chain", 'import shlex\ndef f(n: int):\n    return shlex.sys.modules\n'),
+    ("private module attr", 'import random\ndef f(n: int):\n    return random._os\n'),
+    ("from x import sys", 'from shlex import sys\ndef f(n: int):\n    return n\n'),
+    ("star import", 'from math import *\ndef f(n: int):\n    return n\n'),
 ]
 
 
@@ -332,6 +340,16 @@ def test_sandbox_blocks_side_effects_even_without_static_check(tmp_path, monkeyp
     assert "KALFAYOLU_SECRET_PROBE" not in env[0][1] and "HOME" not in env[0][1]
 
 
+def test_private_c_modules_cannot_load_at_runtime():
+    """Even with the static check bypassed, only known-pure "_" modules may be imported."""
+    from kalfayolu import oracle
+    for mod in ("_ctypes", "_posixsubprocess", "_socket", "_winapi"):
+        code = ('import shlex\ndef f(n: int):\n'
+                f'    return shlex.sys.modules["importlib"].import_module("{mod}").__name__\n').encode()
+        r = oracle.run(code, "f", ["(1,)"])
+        assert r[0][0] == "err", (mod, r)
+
+
 def test_sandbox_still_runs_ordinary_code():
     from kalfayolu import oracle
     code = (b'import datetime, re\nfrom decimal import Decimal\nfrom dataclasses import dataclass\n'
@@ -340,6 +358,17 @@ def test_sandbox_still_runs_ordinary_code():
             b'    return [d.day, str(Decimal(n) / 4), op.join("a", "b"), P(n).x, Counter("aab")["a"]]\n')
     assert oracle.unusable(code, "f") is None
     assert oracle.run(code, "f", ["(1,)"])[0][:2] == ["ok", "[2, '0.25', 'a/b', 1, 2]"]
+    more = (b'import hashlib, statistics, uuid, random, html, json, fractions, ipaddress, calendar, textwrap\n'
+            b'from typing import NamedTuple, Optional\nfrom enum import Enum\nfrom collections import namedtuple\n'
+            b'class C(Enum):\n    A = 1\nclass N(NamedTuple):\n    x: int\nT = namedtuple("T", "a b")\n'
+            b'def f(n: int, o: Optional[int] = None):\n'
+            b'    return [hashlib.sha256(b"x").hexdigest()[:4], statistics.mean([n, 3]), str(uuid.UUID(int=n))[-1],\n'
+            b'            random.Random(n).randint(1, 9), html.escape("<"), json.dumps([n]), str(fractions.Fraction(n, 3)),\n'
+            b'            ipaddress.ip_address("10.0.0.1").is_private, calendar.isleap(2024), textwrap.shorten("a b c d e f", 10),\n'
+            b'            C.A.value, N(n).x, T(1, 2).b]\n')
+    assert oracle.unusable(more, "f") is None
+    r = oracle.run(more, "f", ["(1,)"])[0]
+    assert r[0] == "ok", r
 
 
 def test_os_sandbox_blocks_even_plain_python(tmp_path):
@@ -362,6 +391,43 @@ def test_os_sandbox_blocks_even_plain_python(tmp_path):
     p = subprocess.run(argv, capture_output=True, text=True, env=oracle._env(), timeout=60)
     assert p.stdout.strip() == "['blocked', 'blocked', 'blocked']", p.stdout + p.stderr
     assert not (tmp_path / "w").exists()
+
+
+def test_sandbox_profile_handles_non_ascii_paths(tmp_path):
+    from kalfayolu import oracle
+    if oracle.sandbox() != "sandbox-exec":
+        pytest.skip("macOS only")
+    assert oracle._sbpl("/Users/ümit") == '"/Users/ümit"'
+    work = tmp_path / "çalışma-ü"
+    work.mkdir()
+    (work / "a.py").write_text("print('started')\n")
+    p = subprocess.run(oracle._wrap([oracle.python(), "-s", "-B", str(work / "a.py")], work, "sandbox-exec"),
+                       capture_output=True, text=True, env=oracle._env(), timeout=60)
+    assert p.stdout.strip() == "started", p.stderr
+
+
+def test_no_os_sandbox_platform_refuses_by_default(env, monkeypatch):
+    from kalfayolu import oracle
+    db, _ = env
+    add_total(db)
+    monkeypatch.setattr(oracle.sys, "platform", "win32")
+    monkeypatch.setenv("KALFAYOLU_SANDBOX", "auto")
+    with pytest.raises(engine.KalfaYoluError, match="KALFAYOLU_SANDBOX=off"):
+        engine.start(db)
+    assert engine.report(db)["unchecked"] == []  # nothing was marked ungradable
+    monkeypatch.setenv("KALFAYOLU_SANDBOX", "off")
+    assert engine.start(db, "fix")[0] is not None
+
+
+def test_required_sandbox_missing_does_not_mark_functions(env, monkeypatch):
+    from kalfayolu import oracle
+    db, _ = env
+    add_total(db)
+    monkeypatch.setenv("KALFAYOLU_SANDBOX", "required")
+    monkeypatch.setattr(oracle, "_probe", lambda kind, py: False)
+    with pytest.raises(engine.KalfaYoluError, match="sandbox"):
+        engine.start(db)
+    assert engine.report(db)["unchecked"] == [] and engine.counts(db)["new"] == 1
 
 
 def test_sandbox_modes(monkeypatch):
