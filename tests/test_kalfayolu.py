@@ -657,10 +657,16 @@ def test_uninstall_removes_only_ours(env, claude_home, capsys):
     assert cli.main(["uninstall"]) == 0 and "not found" in capsys.readouterr().out
 
 
-def test_uninstall_purge_needs_confirmation(env, claude_home):
-    from kalfayolu import cli
+def test_uninstall_purge_needs_confirmation(env, claude_home, monkeypatch, capsys):
+    from kalfayolu import cli, install
+    env[0].close()  # Windows can't delete a database that is still open
     home = store.home()
+    assert "claude-config" in os.environ["CLAUDE_CONFIG_DIR"] and "home" in str(home)  # only test folders
     assert cli.main(["uninstall", "--purge"]) == 1 and home.exists()  # no terminal and no --yes
+    with monkeypatch.context() as m:  # undoes only this patch, never the fixtures' isolation
+        m.setattr(install.shutil, "rmtree", lambda p: (_ for _ in ()).throw(PermissionError(32, "in use")))
+        assert cli.main(["uninstall", "--purge", "--yes"]) == 1  # a clear message, not a traceback
+    assert "close it and run this again" in capsys.readouterr().err
     assert cli.main(["uninstall", "--purge", "--yes"]) == 0 and not home.exists()
 
 

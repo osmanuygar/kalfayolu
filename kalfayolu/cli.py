@@ -367,7 +367,10 @@ def cmd_uninstall(db, a):
         if _confirm(t(f"Delete all Kalfa Yolu data in {home}?", f"{home} içindeki bütün Kalfa Yolu verileri silinsin mi?"),
                     a.yes):
             db.close()
-            install.purge()
+            try:
+                install.purge()
+            except install.InstallError as e:
+                raise KalfaYoluError(str(e))
             print(t("Data deleted.", "Veriler silindi."))
 
 

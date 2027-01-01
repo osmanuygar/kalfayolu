@@ -184,4 +184,8 @@ def purge():
     home = store.home()
     if home.resolve() in (Path.home().resolve(), Path(home.anchor)):
         raise InstallError(f"refusing to delete {home}")
-    shutil.rmtree(home)
+    try:
+        shutil.rmtree(home)
+    except OSError as e:  # e.g. Windows won't delete a file another process has open
+        raise InstallError(f"couldn't delete everything in {home} ({e.strerror or e}). If Kalfa Yolu is still "
+                           "running somewhere (an open MCP client, a terminal), close it and run this again.")
