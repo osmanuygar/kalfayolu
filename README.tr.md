@@ -158,6 +158,8 @@ Hiçbir filtre kusursuz değildir. Bir şey paylaşmadan önce neyin kaydedildi�
 (`kalfayolu setup <id> --steps`) ve kendin çalıştırmayacağın kodu kaydetme. Kalfa Yolu'nun üçüncü parti
 çalışma zamanı bağımlılığı yoktur.
 
+Bunların herhangi birini atlatmanın bir yolunu bulduysan lütfen gizli olarak bildir: bkz. [SECURITY.md](SECURITY.md).
+
 ## Kurulumlar: AI'ın senin için kurduklarını öğrenmek
 
 Bir agent bilmediğin bir şeyi kurduğunda ya da yapılandırdığında, Kalfa Yolu bunu kaydeder ve öğrenmene

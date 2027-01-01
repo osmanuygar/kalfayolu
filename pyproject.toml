@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kalfayolu"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Short, AI-free practice generated from the code your AI wrote; works with any LLM, no git needed"
 readme = "README.md"
 license = { text = "MIT" }
@@ -13,6 +13,9 @@ dependencies = []
 
 [project.scripts]
 kalfayolu = "kalfayolu.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "kalfayolu.__version__" }
 
 [tool.setuptools]
 packages = ["kalfayolu", "kalfayolu.labs.en", "kalfayolu.labs.tr"]

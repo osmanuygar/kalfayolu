@@ -78,6 +78,19 @@ def capture(db, source, origin=None, examples=None, only=None) -> list[str]:
     return stored
 
 
+def capture_text(db, text, origin=None, examples=None) -> list[str]:
+    """Stores the functions in text: plain code, or an AI answer with ```python blocks.
+
+    With several blocks, each gets its own origin (origin#1, origin#2...) so they don't overwrite each other.
+    """
+    names = []
+    blocks = extract(text)
+    for i, block in enumerate(blocks):
+        label = f"{origin}#{i + 1}" if origin and len(blocks) > 1 else origin
+        names += capture(db, block, label, examples)
+    return names
+
+
 def _body(raw, name):
     try:
         fn = mutate.functions(raw).get(name)

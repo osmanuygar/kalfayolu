@@ -74,144 +74,8 @@ FORBIDDEN_ATTRS = {
 DUNDER_IN_TEXT = re.compile(r"__(" + "|".join(sorted(x.strip("_") for x in FORBIDDEN_ATTRS if x.startswith("__")))
                             + r")__")
 
-HARNESS = r"""
-import ast, copy, inspect, itertools, json, os, re, signal, sys
-
-src_path, func, inputs_path, allowed_path = sys.argv[1:5]
-with open(inputs_path) as f:
-    inputs = json.load(f)
-with open(allowed_path) as f:
-    allowed = set(json.load(f))
-KEEP = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
-        ast.Assign, ast.AnnAssign)
-try:
-    with open(src_path, "rb") as f:
-        tree = ast.parse(f.read())
-    tree.body = [n for n in tree.body if isinstance(n, KEEP)]
-    code = compile(tree, "target.py", "exec")
-except BaseException as e:  # report it instead of dying silently
-    os.write(1, ("\n@@KALFAYOLU@@" + json.dumps({"fatal": type(e).__name__})).encode())
-    os._exit(0)
-import importlib
-for n in ast.walk(tree):  # load allowed modules (and what they need) before the doors close
-    for name in ([x.name for x in n.names] if isinstance(n, ast.Import)
-                 else [n.module] if isinstance(n, ast.ImportFrom) and n.module else []):
-        if name in allowed or name.split(".")[0] in allowed:
-            try:
-                importlib.import_module(name)
-            except Exception:
-                pass
-
-out_fd = os.dup(1)                     # results go here; the target's own output is discarded
-null = os.open(os.devnull, os.O_WRONLY)
-os.dup2(null, 1)
-os.dup2(null, 2)
-sys.stdout = sys.stderr = open(os.devnull, "w")
-roots = {os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix,
-                                       os.path.dirname(os.__file__))}
-sys.path[:] = [p for p in sys.path if p and any(os.path.realpath(p).startswith(r) for r in roots)]
-os.chdir(os.path.dirname(os.path.abspath(src_path)))
-
-try:
-    import resource
-    for lim, val in ((resource.RLIMIT_CPU, %(cpu)d), (resource.RLIMIT_FSIZE, 0),
-                     (getattr(resource, "RLIMIT_NPROC", None), 0),
-                     (getattr(resource, "RLIMIT_AS", None), 2 << 30)):
-        if lim is not None:
-            try:
-                resource.setrlimit(lim, (val, val))
-            except (ValueError, OSError):
-                pass
-except ImportError:
-    pass
-
-def under_python(p):
-    try:
-        p = os.path.realpath(os.fsdecode(p))
-    except Exception:
-        return False
-    return any(p == r or p.startswith(r + os.sep) for r in roots)
-
-BLOCK = ("os.", "subprocess.", "socket.", "shutil.", "ctypes.", "pty.", "urllib.", "http.", "ftplib.",
-         "smtplib.", "poplib.", "imaplib.", "nntplib.", "telnetlib.", "webbrowser.", "sqlite3.", "winreg.",
-         "msvcrt.", "fcntl.", "mmap.", "glob.", "pathlib.", "tempfile.", "syslog.", "resource.", "signal.",
-         "sys.addaudithook", "sys.setprofile", "sys.settrace", "pickle.", "shelve.", "builtins.input",
-         "_posixsubprocess", "_winapi.", "_overlapped.", "_wmi.", "winsound.", "cpython.remote_debugger",
-         "sys.remote_exec")
-
-def audit(event, args):
-    if event == "import":
-        name = args[0] or ""
-        if name in allowed or name.split(".")[0] in allowed or name.startswith("encodings."):
-            return
-        raise PermissionError("import " + name)
-    if event == "open":
-        path, mode = args[0], args[1]
-        if mode in (None, "r", "rb") and isinstance(path, (str, bytes)) and under_python(path):
-            return
-        raise PermissionError("open")
-    if event in ("os.listdir", "os.scandir") and args and args[0] is not None and under_python(args[0]):
-        return
-    if event.startswith(BLOCK):
-        raise PermissionError(event)
-
-# Some dangerous modules are loaded at startup (on Windows, _winapi), and importlib.import_module() raises no
-# audit "import" event at all, so the allowlist alone can't keep them out. A None entry in sys.modules makes
-# every kind of import of that name fail. Modules that already hold a reference keep it.
-for name in ("_winapi", "_overlapped", "msvcrt", "winreg", "_wmi", "_posixsubprocess", "_ctypes", "ctypes",
-             "_socket", "socket", "_ssl", "ssl", "subprocess", "_multiprocessing", "multiprocessing",
-             "_posixshmem", "pty", "fcntl", "mmap"):
-    sys.modules[name] = None
-
-sys.addaudithook(audit)
-
-def emit(obj):
-    os.write(out_fd, ("\n@@KALFAYOLU@@" + json.dumps(obj)).encode())
-
-ns = {"__name__": "kalfayolu_target"}
-try:
-    exec(code, ns)
-    fn = ns[func]
-except BaseException as e:
-    emit({"fatal": type(e).__name__})
-    os._exit(0)
-
-class Slow(BaseException):
-    pass
-
-def alarm(*_):
-    raise Slow()
-
-timer = hasattr(signal, "setitimer")
-if timer:
-    signal.signal(signal.SIGALRM, alarm)
-
-def norm(v):
-    return re.sub(r" at 0x[0-9a-fA-F]+", "", repr(v))[:2000]
-
-out = []
-for raw in inputs:
-    args = ast.literal_eval(raw)
-    work = copy.deepcopy(args)
-    if timer:
-        signal.setitimer(signal.ITIMER_REAL, %(timeout)s)
-    try:
-        r = fn(*work)
-        if inspect.isgenerator(r):
-            r = list(itertools.islice(r, 1000))
-        out.append(["ok", norm(r), norm(work)])
-    except Slow:
-        out.append(["timeout"])
-    except RecursionError:
-        out.append(["err", "RecursionError"])
-    except Exception as e:
-        out.append(["err", type(e).__name__])
-    finally:
-        if timer:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-emit(out)
-os._exit(0)
-""" % {"timeout": CALL_TIMEOUT, "cpu": RUN_TIMEOUT}
+# The program that runs the code: a normal Python file, copied into each run's temporary folder.
+HARNESS = (Path(__file__).parent / "_harness.py").read_text("utf-8")
 
 
 class OracleError(Exception):
@@ -519,11 +383,11 @@ def run(raw: bytes, func: str, inputs: list[str]) -> list:
         d = Path(tmp)
         (d / "harness.py").write_text(HARNESS, "utf-8")
         (d / "target.py").write_bytes(raw)
-        (d / "inputs.json").write_text(json.dumps(inputs), "utf-8")
-        (d / "allowed.json").write_text(json.dumps(sorted(ALLOWED_IMPORTS | RUNTIME_EXTRA | RUNTIME_PRIVATE)), "utf-8")
+        job = {"func": func, "inputs": inputs, "allowed": sorted(ALLOWED_IMPORTS | RUNTIME_EXTRA | RUNTIME_PRIVATE),
+               "call_timeout": CALL_TIMEOUT, "cpu_limit": RUN_TIMEOUT}
+        (d / "job.json").write_text(json.dumps(job), "utf-8")
         try:
-            argv = [python(), "-s", "-B", str(d / "harness.py"), str(d / "target.py"), func,
-                    str(d / "inputs.json"), str(d / "allowed.json")]
+            argv = [python(), "-s", "-B", str(d / "harness.py"), str(d / "target.py"), str(d / "job.json")]
             p = subprocess.run(_wrap(argv, d, sandbox()),
                                cwd=d, env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=RUN_TIMEOUT)

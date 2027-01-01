@@ -153,6 +153,8 @@ Recorded text is also handled carefully:
 No filter is perfect. Check what was recorded (`kalfayolu setup <id> --steps`) before you share anything, and
 don't capture code you wouldn't run yourself. Kalfa Yolu has no third-party runtime dependencies.
 
+Found a way around any of this? Please report it privately: see [SECURITY.md](SECURITY.md).
+
 ## Setups: learning what the AI set up for you
 
 When an agent installs or configures something you don't know, Kalfa Yolu records it and helps you learn it.
