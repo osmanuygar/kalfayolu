@@ -155,12 +155,13 @@ def audit(event, args):
     if event.startswith(BLOCK):
         raise PermissionError(event)
 
-# Python loads some dangerous modules at startup (on Windows, _winapi). An import that is already cached
-# raises no audit event, so the allowlist would never see it: drop them from the cache so that reaching
-# them again needs a real import, which the hook refuses. Modules already holding a reference keep it.
+# Some dangerous modules are loaded at startup (on Windows, _winapi), and importlib.import_module() raises no
+# audit "import" event at all, so the allowlist alone can't keep them out. A None entry in sys.modules makes
+# every kind of import of that name fail. Modules that already hold a reference keep it.
 for name in ("_winapi", "_overlapped", "msvcrt", "winreg", "_wmi", "_posixsubprocess", "_ctypes", "ctypes",
-             "_socket", "socket", "subprocess", "_multiprocessing", "_posixshmem", "pty", "fcntl", "mmap"):
-    sys.modules.pop(name, None)
+             "_socket", "socket", "_ssl", "ssl", "subprocess", "_multiprocessing", "multiprocessing",
+             "_posixshmem", "pty", "fcntl", "mmap"):
+    sys.modules[name] = None
 
 sys.addaudithook(audit)
 

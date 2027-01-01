@@ -330,11 +330,13 @@ def test_sandbox_blocks_side_effects_even_without_static_check(tmp_path, monkeyp
         'import socket\ndef f(n: int):\n    socket.create_connection(("127.0.0.1", 9))\n    return n\n',
         'import subprocess\ndef f(n: int):\n    return subprocess.run(["true"]).returncode\n',
     ]
+    blocked = {"PermissionError", "ModuleNotFoundError"}
     for code in attacks:
         try:  # blocked either when the call runs or already when the module loads
-            assert oracle.run(code.encode(), "f", ["(1,)"]) == [["err", "PermissionError"]], code
+            r = oracle.run(code.encode(), "f", ["(1,)"])
+            assert r[0][0] == "err" and r[0][1] in blocked, (code, r)
         except oracle.OracleError as e:
-            assert str(e) == "PermissionError", code
+            assert str(e) in blocked, code
     assert not flag.exists()
     env = oracle.run(b'import os\ndef f(n: int):\n    return sorted(os.environ)\n', "f", ["(1,)"])
     assert "KALFAYOLU_SECRET_PROBE" not in env[0][1] and "HOME" not in env[0][1]
@@ -353,7 +355,8 @@ def test_private_c_modules_cannot_load_at_runtime():
 def test_preloaded_dangerous_modules_are_out_of_reach(tmp_path):
     """On Windows, _winapi is loaded at startup; it must still be unusable (CreateProcess must not run)."""
     from kalfayolu import oracle
-    look = b'import shlex\ndef f(n: int):\n    return [m for m in ("_winapi", "_posixsubprocess", "_socket") if m in shlex.sys.modules]\n'
+    look = (b'import shlex\ndef f(n: int):\n'
+            b'    return [m for m in ("_winapi", "_posixsubprocess", "_socket") if shlex.sys.modules.get(m)]\n')
     assert oracle.run(look, "f", ["(1,)"]) == [["ok", "[]", "(1,)"]]
     flag = tmp_path / "pwned.txt"
     spawn = (
