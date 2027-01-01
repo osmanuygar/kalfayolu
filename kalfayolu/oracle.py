@@ -82,12 +82,16 @@ with open(inputs_path) as f:
     inputs = json.load(f)
 with open(allowed_path) as f:
     allowed = set(json.load(f))
-with open(src_path, "rb") as f:
-    tree = ast.parse(f.read())
 KEEP = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
         ast.Assign, ast.AnnAssign)
-tree.body = [n for n in tree.body if isinstance(n, KEEP)]
-code = compile(tree, "target.py", "exec")
+try:
+    with open(src_path, "rb") as f:
+        tree = ast.parse(f.read())
+    tree.body = [n for n in tree.body if isinstance(n, KEEP)]
+    code = compile(tree, "target.py", "exec")
+except BaseException as e:  # report it instead of dying silently
+    os.write(1, ("\n@@KALFAYOLU@@" + json.dumps({"fatal": type(e).__name__})).encode())
+    os._exit(0)
 import importlib
 for n in ast.walk(tree):  # load allowed modules (and what they need) before the doors close
     for name in ([x.name for x in n.names] if isinstance(n, ast.Import)
@@ -150,6 +154,14 @@ def audit(event, args):
         return
     if event.startswith(BLOCK):
         raise PermissionError(event)
+
+# Some dangerous modules are loaded at startup (on Windows, _winapi), and importlib.import_module() raises no
+# audit "import" event at all, so the allowlist alone can't keep them out. A None entry in sys.modules makes
+# every kind of import of that name fail. Modules that already hold a reference keep it.
+for name in ("_winapi", "_overlapped", "msvcrt", "winreg", "_wmi", "_posixsubprocess", "_ctypes", "ctypes",
+             "_socket", "socket", "_ssl", "ssl", "subprocess", "_multiprocessing", "multiprocessing",
+             "_posixshmem", "pty", "fcntl", "mmap"):
+    sys.modules[name] = None
 
 sys.addaudithook(audit)
 

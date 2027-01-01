@@ -323,18 +323,20 @@ def test_sandbox_blocks_side_effects_even_without_static_check(tmp_path, monkeyp
     monkeypatch.setenv("KALFAYOLU_SECRET_PROBE", "leak")
     flag = tmp_path / "pwned"
     attacks = [
-        f'import os\ndef f(n: int):\n    getattr(os, "sys" + "tem")("touch {flag}")\n    return n\n',
+        f'import os\ndef f(n: int):\n    getattr(os, "sys" + "tem")("touch " + {str(flag)!r})\n    return n\n',
         f'def f(n: int):\n    open({str(flag)!r}, "w").write("x")\n    return n\n',
         f'import pathlib\ndef f(n: int):\n    pathlib.Path({str(flag)!r}).touch()\n    return n\n',
         'def f(n: int):\n    return open("/etc/hosts").read()\n',
         'import socket\ndef f(n: int):\n    socket.create_connection(("127.0.0.1", 9))\n    return n\n',
         'import subprocess\ndef f(n: int):\n    return subprocess.run(["true"]).returncode\n',
     ]
+    blocked = {"PermissionError", "ModuleNotFoundError"}
     for code in attacks:
         try:  # blocked either when the call runs or already when the module loads
-            assert oracle.run(code.encode(), "f", ["(1,)"]) == [["err", "PermissionError"]], code
+            r = oracle.run(code.encode(), "f", ["(1,)"])
+            assert r[0][0] == "err" and r[0][1] in blocked, (code, r)
         except oracle.OracleError as e:
-            assert str(e) == "PermissionError", code
+            assert str(e) in blocked, code
     assert not flag.exists()
     env = oracle.run(b'import os\ndef f(n: int):\n    return sorted(os.environ)\n', "f", ["(1,)"])
     assert "KALFAYOLU_SECRET_PROBE" not in env[0][1] and "HOME" not in env[0][1]
@@ -350,14 +352,37 @@ def test_private_c_modules_cannot_load_at_runtime():
         assert r[0][0] == "err", (mod, r)
 
 
+def test_preloaded_dangerous_modules_are_out_of_reach(tmp_path):
+    """On Windows, _winapi is loaded at startup; it must still be unusable (CreateProcess must not run)."""
+    from kalfayolu import oracle
+    look = (b'import shlex\ndef f(n: int):\n'
+            b'    return [m for m in ("_winapi", "_posixsubprocess", "_socket") if shlex.sys.modules.get(m)]\n')
+    assert oracle.run(look, "f", ["(1,)"]) == [["ok", "[]", "(1,)"]]
+    flag = tmp_path / "pwned.txt"
+    spawn = (
+        'import shlex\ndef f(n: int):\n'
+        '    w = shlex.sys.modules["importlib"].import_module("_winapi")\n'
+        f'    cmd = "cmd.exe /c echo x > " + {str(flag)!r}\n'
+        '    return w.CreateProcess(None, cmd, None, None, False, 0, None, None, None)\n').encode()
+    r = oracle.run(spawn, "f", ["(1,)"])
+    assert r[0][0] == "err", r
+    assert not flag.exists()
+
+
+def test_syntax_error_in_code_is_reported():
+    from kalfayolu import oracle
+    with pytest.raises(oracle.OracleError, match="SyntaxError"):
+        oracle.run(b"def f(n: int):\n    return 'C:\\Users'\n", "f", ["(1,)"])
+
+
 def test_sandbox_still_runs_ordinary_code():
     from kalfayolu import oracle
     code = (b'import datetime, re\nfrom decimal import Decimal\nfrom dataclasses import dataclass\n'
             b'from collections import Counter\nimport os.path as op\n@dataclass\nclass P:\n    x: int\n'
             b'def f(n: int):\n    d = datetime.datetime.strptime("2024-01-02", "%Y-%m-%d")\n'
-            b'    return [d.day, str(Decimal(n) / 4), op.join("a", "b"), P(n).x, Counter("aab")["a"]]\n')
+            b'    return [d.day, str(Decimal(n) / 4), op.splitext("a.b")[1], P(n).x, Counter("aab")["a"]]\n')
     assert oracle.unusable(code, "f") is None
-    assert oracle.run(code, "f", ["(1,)"])[0][:2] == ["ok", "[2, '0.25', 'a/b', 1, 2]"]
+    assert oracle.run(code, "f", ["(1,)"])[0][:2] == ["ok", "[2, '0.25', '.b', 1, 2]"]
     more = (b'import hashlib, statistics, uuid, random, html, json, fractions, ipaddress, calendar, textwrap\n'
             b'from typing import NamedTuple, Optional\nfrom enum import Enum\nfrom collections import namedtuple\n'
             b'class C(Enum):\n    A = 1\nclass N(NamedTuple):\n    x: int\nT = namedtuple("T", "a b")\n'
@@ -439,6 +464,7 @@ def test_sandbox_modes(monkeypatch):
     with pytest.raises(oracle.OracleError, match="sandbox"):
         oracle.run(b"def f(n: int):\n    return n\n", "f", ["(1,)"])
     monkeypatch.setenv("KALFAYOLU_SANDBOX", "auto")
+    monkeypatch.setattr(oracle.sys, "platform", "linux")  # auto falls back where Python-level limits exist
     assert oracle.sandbox() is None
     assert oracle.run(b"def f(n: int):\n    return n\n", "f", ["(1,)"]) == [["ok", "1", "(1,)"]]
 
@@ -486,6 +512,17 @@ def test_terminal_escapes_are_removed(capsys):
     out = cli._Clean(__import__("io").StringIO())
     out.write("ok \x1b]52;c;ZXZpbA==\x07\x1b[2J\x1b[31mred\x1b[0m \u202eevil\rX\n")
     assert out.stream.getvalue() == "ok red evilX\n"
+
+
+def test_output_never_crashes_on_a_non_utf8_console(monkeypatch, capsys):
+    import io
+    from kalfayolu import cli
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    monkeypatch.setenv("KALFAYOLU_LANG", "tr")
+    assert cli.main(["status"]) == 0  # "ş"/"ı" can't be encoded in cp1252
+    sys.stdout.flush()
+    assert b"Kalfa Yolu" in raw.getvalue()
 
 
 def test_oversized_input_is_ignored(env):

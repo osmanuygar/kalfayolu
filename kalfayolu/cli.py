@@ -396,6 +396,11 @@ def parser():
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):  # a Windows console may not be UTF-8: never crash on "✔" or "ş"
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     if not isinstance(sys.stdout, _Clean):
         sys.stdout = _Clean(sys.stdout)
         sys.stderr = _Clean(sys.stderr)
