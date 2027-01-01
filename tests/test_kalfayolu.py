@@ -73,6 +73,46 @@ def test_capture_from_llm_answer(env):
     assert engine.capture(db, "not python at all {") == []
 
 
+def test_capture_text_keeps_blocks_apart(env):
+    db, _ = env
+    answer = ("```python\n" + CODE + "```\nand\n```python\n"
+              "def other(a):\n    b = a\n    c = b\n    return c\n```\n")
+    assert engine.capture_text(db, answer, "chat") == ["total", "other"]
+    assert {r["origin"] for r in db.execute("SELECT origin FROM units")} == {"chat#1", "chat#2"}
+
+
+def test_add_handles_every_file(env, tmp_path, capsys):
+    from kalfayolu import cli
+    db, _ = env
+    setup = tmp_path / "setup.md"
+    setup.write_text("Install it:\n```bash\nsudo apt-get install -y nginx\nsudo systemctl reload nginx\n```\n")
+    code = tmp_path / "price.py"
+    code.write_text(CODE)
+    assert cli.main(["add", str(setup), str(code)]) == 0  # a setup-only first file used to stop here
+    out = capsys.readouterr().out
+    assert "Setup #1" in out and "Added: total" in out
+
+
+def test_harness_is_self_contained():
+    from kalfayolu import _harness, oracle
+    src = (Path(_harness.__file__)).read_text()
+    assert "kalfayolu" not in src.replace('"kalfayolu_target"', "").split('"""', 2)[2]  # stdlib only
+    assert oracle.HARNESS == src  # importing it above ran nothing; this is what gets copied
+
+
+def test_version_has_one_source():
+    import kalfayolu
+    text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+    assert 'dynamic = ["version"]' in text and "kalfayolu.__version__" in text
+    assert "version = \"" not in text.split("[project]")[1].split("[")[0]
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        installed = version("kalfayolu")
+    except PackageNotFoundError:  # running from a checkout without installing
+        return
+    assert installed == kalfayolu.__version__
+
+
 @pytest.mark.parametrize("kind", ["fix", "write"])
 def test_full_cycle(env, kind):
     db, _ = env

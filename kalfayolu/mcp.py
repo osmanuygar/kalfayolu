@@ -82,14 +82,7 @@ def call(name, args):
                 raise ValueError(f"code is longer than {engine.MAX_CODE} characters")
             if args.get("origin") is not None and (not isinstance(args["origin"], str) or len(args["origin"]) > 1000):
                 raise ValueError("origin must be a short string")
-            names = []
-            blocks = engine.extract(code)
-            for i, block in enumerate(blocks):
-                origin = args.get("origin")
-                if origin and len(blocks) > 1:
-                    origin = f"{origin}#{i + 1}"
-                names += engine.capture(db, block, origin, args.get("examples"))
-            return json.dumps({"stored": names})
+            return json.dumps({"stored": engine.capture_text(db, code, args.get("origin"), args.get("examples"))})
         if name == "kalfayolu_capture_setup":
             sid = setups.save(db, args)
             return f"Recorded as setup #{sid}. The user can learn it with: kalfayolu setup {sid}"

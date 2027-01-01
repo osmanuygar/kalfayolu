@@ -72,7 +72,7 @@ def show(ex):
 
 
 def cmd_add(db, a):
-    names = []
+    names, recorded = [], 0
     for src in a.paths or ["-"]:
         if src == "-":
             if sys.stdin.isatty():
@@ -90,20 +90,16 @@ def cmd_add(db, a):
             except (OSError, UnicodeDecodeError) as e:
                 raise KalfaYoluError(f"{src}: {e}")
             origin = a.name or str(p.resolve())
-        blocks = engine.extract(text)
-        for i, code in enumerate(blocks):
-            label = origin and (origin if len(blocks) == 1 else f"{origin}#{i + 1}")
-            names += engine.capture(db, code, label)
+        names += engine.capture_text(db, text, origin)
         sid = setups.from_text(db, text, a.name)
         if sid:
+            recorded += 1
             n = len(setups.steps(db, sid))
             print(t(f"Setup #{sid} recorded ({n} steps). To learn it: kalfayolu setup {sid}",
                     f"Kurulum #{sid} kaydedildi ({n} adım). Öğrenmek için: kalfayolu setup {sid}"))
-            if not names:
-                return
     if names:
         print(t("Added: ", "Eklendi: ") + ", ".join(names))
-    else:
+    elif not recorded:
         print(t("No new functions (only top-level Python functions of 4+ lines are used).",
                 "Yeni fonksiyon yok (yalnızca 4+ satırlık üst düzey Python fonksiyonları alınır)."))
 
