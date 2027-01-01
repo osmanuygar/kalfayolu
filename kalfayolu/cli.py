@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import engine, labs, mcp, mutate, oracle, setups, store
+from . import engine, install, labs, mcp, mutate, oracle, setups, store
 from .engine import KalfaYoluError
 from .i18n import t
 
@@ -316,6 +316,78 @@ def review(db, row, st):
     print(f"\n{right}/{len(qs)} " + t("correct. Next review: ", "doğru. Sonraki tekrar: ") + when(due))
 
 
+def _confirm(question, yes):
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise KalfaYoluError(t("Not a terminal: add --yes to confirm.", "Terminal değil: onaylamak için --yes ekle."))
+    return ask(question + t(" [y/N] ", " [e/H] ")).lower().startswith(("y", "e"))
+
+
+def cmd_install(db, a):
+    dry = a.dry_run
+    if dry:
+        print(t("Dry run: nothing will be changed.", "Deneme: hiçbir şey değiştirilmeyecek."))
+    try:
+        exe = install.executable()
+        if not a.no_hook:
+            r = install.set_hook(exe, dry)
+            print(t("Hook       ", "Hook       ") + {
+                "added": t("added to ", "eklendi: "), "updated": t("updated in ", "güncellendi: "),
+                "unchanged": t("already set in ", "zaten ayarlı: ")}[r] + str(install.settings_path()))
+        if not a.no_mcp:
+            r = install.set_mcp(exe, dry)
+            if r == "no-claude":
+                print(t("MCP server skipped: the claude command isn't installed. For other clients (Cursor, "
+                        "Claude Desktop...) add this to their MCP settings:\n",
+                        "MCP sunucusu atlandı: claude komutu kurulu değil. Diğer istemciler (Cursor, Claude "
+                        "Desktop...) için bunu MCP ayarlarına ekle:\n") + install.mcp_snippet(exe))
+            else:
+                print(t("MCP server ", "MCP sunucusu ") + {
+                    "added": t("registered (user scope)", "kaydedildi (kullanıcı düzeyi)"),
+                    "updated": t("updated (user scope)", "güncellendi (kullanıcı düzeyi)"),
+                    "unchanged": t("already registered", "zaten kayıtlı")}[r])
+    except install.InstallError as e:
+        raise KalfaYoluError(str(e))
+    if not dry:
+        print(t("\nStart a new Claude Code session (or open /hooks once) for it to take effect.",
+                "\nEtkinleşmesi için yeni bir Claude Code oturumu başlat (ya da /hooks menüsünü bir kez aç)."))
+
+
+def cmd_uninstall(db, a):
+    try:
+        hook = install.remove_hook(a.dry_run)
+        server = install.remove_mcp(a.dry_run)
+    except install.InstallError as e:
+        raise KalfaYoluError(str(e))
+    print(t("Hook: ", "Hook: ") + (t("removed", "kaldırıldı") if hook else t("not found", "bulunamadı")))
+    print(t("MCP server: ", "MCP sunucusu: ") + (t("removed", "kaldırıldı") if server else t("not found", "bulunamadı")))
+    if a.purge and not a.dry_run:
+        home = store.home()
+        if _confirm(t(f"Delete all Kalfa Yolu data in {home}?", f"{home} içindeki bütün Kalfa Yolu verileri silinsin mi?"),
+                    a.yes):
+            db.close()
+            try:
+                install.purge()
+            except install.InstallError as e:
+                raise KalfaYoluError(str(e))
+            print(t("Data deleted.", "Veriler silindi."))
+
+
+def cmd_clean(db, a):
+    items = install.leftovers(db)
+    if not items:
+        print(t("Nothing to clean.", "Temizlenecek bir şey yok."))
+        return
+    for p in items:
+        print("  " + str(p))
+    if a.dry_run:
+        return
+    if _confirm(t(f"Delete these {len(items)} item(s)?", f"Bu {len(items)} öğe silinsin mi?"), a.yes):
+        install.remove(items)
+        print(t("Cleaned.", "Temizlendi."))
+
+
 def cmd_report(db, a):
     r = engine.report(db)
     if a.json:
@@ -388,6 +460,17 @@ def parser():
     q = add("status", cmd_status, "what is due")
     q.add_argument("--quiet", action="store_true")
     add("mcp", None, "MCP server (stdio)")
+    q = add("install", cmd_install, "connect to Claude Code: hook and MCP server")
+    q.add_argument("--no-hook", action="store_true")
+    q.add_argument("--no-mcp", action="store_true")
+    q.add_argument("--dry-run", action="store_true", help="show what would change")
+    q = add("uninstall", cmd_uninstall, "remove the hook and MCP server")
+    q.add_argument("--purge", action="store_true", help="also delete all data")
+    q.add_argument("--yes", action="store_true")
+    q.add_argument("--dry-run", action="store_true")
+    q = add("clean", cmd_clean, "delete leftover exercise folders and old backups")
+    q.add_argument("--yes", action="store_true")
+    q.add_argument("--dry-run", action="store_true")
     return p
 
 

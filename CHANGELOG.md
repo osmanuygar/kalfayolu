@@ -3,6 +3,14 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [semantic versioning](https://semver.org/) (before 1.0, a minor version may break things).
 
+## [Unreleased]
+
+### Added
+- `kalfayolu install`: connects to Claude Code in one step (adds the hook, registers the MCP server). It merges
+  into your settings, backs them up once, refuses to touch invalid JSON, is safe to rerun and has `--dry-run`.
+- `kalfayolu uninstall` (with `--purge` to delete data) and `kalfayolu clean` (leftover exercise folders and
+  the 0.1 database backup).
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
@@ -53,6 +61,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 First release: exercises from functions in agent-signed git commits, graded by the project's tests.
 
-[0.3.0]: https://github.com/osmanuygar/kalfayolu/compare/c6531a6...HEAD
+[Unreleased]: https://github.com/osmanuygar/kalfayolu/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/osmanuygar/kalfayolu/compare/c6531a6...v0.3.0
 [0.2.0]: https://github.com/osmanuygar/kalfayolu/compare/aa59491...c6531a6
 [0.1.0]: https://github.com/osmanuygar/kalfayolu/commit/aa59491

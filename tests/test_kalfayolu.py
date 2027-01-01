@@ -1,4 +1,4 @@
-import ast, json, subprocess, sys, time
+import ast, json, os, subprocess, sys, time
 from pathlib import Path
 
 import pytest
@@ -572,6 +572,116 @@ def test_oversized_input_is_ignored(env):
     big = {"title": "x" * 1000, "steps": [{"command": "a", "why": "b"}] * 2}
     with pytest.raises(ValueError):
         setups.save(db, big)
+
+
+# ---------- install / uninstall / clean ----------
+
+@pytest.fixture
+def claude_home(tmp_path, monkeypatch):
+    """A private Claude config dir and a fake `claude` command that records its calls."""
+    from kalfayolu import install
+    cfg = tmp_path / "claude-config"
+    cfg.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    calls, registered = [], {}
+
+    def run(args):
+        calls.append(args[1:])
+        if args[1:3] == ["mcp", "get"]:
+            ok = "kalfayolu" in registered
+            return subprocess.CompletedProcess(args, 0 if ok else 1, registered.get("kalfayolu", ""), "")
+        if args[1:3] == ["mcp", "add"]:
+            registered["kalfayolu"] = f"Scope: User config\nCommand: {args[-2]}\n"
+        if args[1:3] == ["mcp", "remove"]:
+            registered.pop("kalfayolu", None)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(install, "_run", run)
+    monkeypatch.setattr(install, "_claude", lambda: "/usr/bin/claude")
+    monkeypatch.setattr(install, "executable", lambda: "/opt/kalfa yolu/bin/kalfayolu")
+    return cfg / "settings.json", calls, registered
+
+
+def test_install_merges_and_is_idempotent(env, claude_home, capsys):
+    from kalfayolu import cli, install
+    settings, calls, registered = claude_home
+    mine = {"theme": "dark", "hooks": {"PostToolUse": [
+        {"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "prettier --write"}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "/old/path/kalfayolu hook 2>/dev/null || true"}]}]}}
+    settings.write_text(json.dumps(mine))
+    assert cli.main(["install"]) == 0
+    data = json.loads(settings.read_text())
+    groups = data["hooks"]["PostToolUse"]
+    assert data["theme"] == "dark" and groups[0]["hooks"][0]["command"] == "prettier --write"
+    assert len(groups) == 2 and groups[1]["matcher"] == install.MATCHER  # the old kalfayolu hook was replaced
+    if os.name != "nt":
+        assert groups[1]["hooks"][0]["command"] == "'/opt/kalfa yolu/bin/kalfayolu' hook 2>/dev/null || true"
+    assert "kalfayolu" in registered and "updated in" in capsys.readouterr().out
+    assert settings.with_name("settings.json.kalfayolu-backup").exists()
+    # a second run changes nothing
+    before = settings.read_text()
+    assert cli.main(["install"]) == 0
+    assert settings.read_text() == before and "already set" in capsys.readouterr().out
+    assert sum(c[:2] == ["mcp", "add"] for c in calls) == 1
+
+
+def test_install_dry_run_and_broken_settings(env, claude_home, capsys):
+    from kalfayolu import cli
+    settings, calls, registered = claude_home
+    assert cli.main(["install", "--dry-run"]) == 0
+    assert not settings.exists() and not registered
+    settings.write_text("{ not json")
+    assert cli.main(["install"]) == 1
+    assert settings.read_text() == "{ not json"  # never overwrite what we can't read
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+def test_install_without_claude_prints_a_snippet(env, claude_home, monkeypatch, capsys):
+    from kalfayolu import cli, install
+    monkeypatch.setattr(install, "_claude", lambda: None)
+    assert cli.main(["install", "--no-hook"]) == 0
+    out = capsys.readouterr().out
+    assert '"mcpServers"' in out and '"mcp"' in out
+
+
+def test_uninstall_removes_only_ours(env, claude_home, capsys):
+    from kalfayolu import cli
+    settings, calls, registered = claude_home
+    settings.write_text(json.dumps({"hooks": {"PostToolUse": [
+        {"matcher": "Write", "hooks": [{"type": "command", "command": "prettier --write"}]}]}}))
+    cli.main(["install"])
+    assert cli.main(["uninstall"]) == 0
+    data = json.loads(settings.read_text())
+    assert data["hooks"]["PostToolUse"] == [{"matcher": "Write", "hooks": [{"type": "command", "command": "prettier --write"}]}]
+    assert "kalfayolu" not in registered
+    assert cli.main(["uninstall"]) == 0 and "not found" in capsys.readouterr().out
+
+
+def test_uninstall_purge_needs_confirmation(env, claude_home, monkeypatch, capsys):
+    from kalfayolu import cli, install
+    env[0].close()  # Windows can't delete a database that is still open
+    home = store.home()
+    assert "claude-config" in os.environ["CLAUDE_CONFIG_DIR"] and "home" in str(home)  # only test folders
+    assert cli.main(["uninstall", "--purge"]) == 1 and home.exists()  # no terminal and no --yes
+    with monkeypatch.context() as m:  # undoes only this patch, never the fixtures' isolation
+        m.setattr(install.shutil, "rmtree", lambda p: (_ for _ in ()).throw(PermissionError(32, "in use")))
+        assert cli.main(["uninstall", "--purge", "--yes"]) == 1  # a clear message, not a traceback
+    assert "close it and run this again" in capsys.readouterr().err
+    assert cli.main(["uninstall", "--purge", "--yes"]) == 0 and not home.exists()
+
+
+def test_clean_removes_only_leftovers(env, capsys):
+    from kalfayolu import cli
+    db, _ = env
+    add_total(db)
+    ex, _ = engine.start(db, "fix")  # an open exercise: must be kept
+    stale = store.home() / "work" / "999"
+    stale.mkdir(parents=True)
+    (store.home() / "kalfayolu-v1.db").write_text("old")
+    assert cli.main(["clean", "--dry-run"]) == 0 and stale.exists()
+    assert cli.main(["clean", "--yes"]) == 0
+    assert not stale.exists() and not (store.home() / "kalfayolu-v1.db").exists()
+    assert Path(ex["workdir"]).exists()
 
 
 def test_labs(env):

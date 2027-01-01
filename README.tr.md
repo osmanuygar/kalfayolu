@@ -35,16 +35,21 @@ AI kod yazar → arka planda yakalanır (MCP / hook / yapıştırma)
 ## Kurulum
 
 ```bash
-git clone https://github.com/osmanuygar/kalfayolu
-pipx install ./kalfayolu
+pipx install git+https://github.com/osmanuygar/kalfayolu
+kalfayolu install     # Claude Code: hook'u ekler ve MCP sunucusunu kaydeder
 ```
+
+`kalfayolu install` diğer ayarlarına dokunmaz, `settings.json` dosyasını ilk değiştirdiğinde yedeğini alır ve
+tekrar çalıştırmak güvenlidir. `--dry-run` neyi değiştireceğini gösterir; `--no-hook` / `--no-mcp` bir kısmı
+atlar. `claude` komutu yoksa diğer istemcilere yapıştırman için MCP ayarını yazdırır. `kalfayolu uninstall`
+ikisini de kaldırır (`--purge` verilerini de siler).
 
 ## Kod toplama
 
 Birini ya da birkaçını seç; hepsi aynı havuzu besler.
 
 **MCP (her MCP istemcisi, arka planda).** Sunucu, agent'a yazdığı her Python fonksiyonunu `kalfayolu_capture`
-aracına göndermesini söyler:
+aracına göndermesini söyler. `kalfayolu install` bunu Claude Code'a kaydeder; elle:
 
 ```bash
 claude mcp add kalfayolu -s user -- kalfayolu mcp
@@ -52,7 +57,8 @@ claude mcp add kalfayolu -s user -- kalfayolu mcp
 
 Diğer istemciler için `kalfayolu mcp` komutuyla bir stdio sunucusu ekle.
 
-**Claude Code hook'u (agent'ın iş birliği gerekmez).** `~/.claude/settings.json` dosyasına:
+**Claude Code hook'u (agent'ın iş birliği gerekmez).** `kalfayolu install` bunu ekler; elle,
+`~/.claude/settings.json` dosyasına:
 
 ```json
 {"hooks": {"PostToolUse": [{"matcher": "Write|Edit|MultiEdit|Bash",
@@ -90,6 +96,8 @@ kalfayolu add utils.py --name utils  # bir dosya; aynı --name ile sonradan gün
 | `kalfayolu lab [id]` | Olay analizi pratiği |
 | `kalfayolu report` | Beceri haritası, güven farkı ve puanlanamayan fonksiyonlar |
 | `kalfayolu status --quiet` | Bekleyen bir şey varsa tek satır yazar (kabuk istemine koyabilirsin) |
+| `kalfayolu install` / `uninstall` | Claude Code'a bağlar (hook + MCP sunucusu) ya da bağlantıyı kaldırır |
+| `kalfayolu clean` | Kapanmış alıştırmaların klasörlerini ve eski yedekleri siler |
 
 Fonksiyonlar 1, 3, 7, 16, 35 ve 90 gün sonra, mümkünse farklı türde bir hatayla geri gelir.
 
