@@ -209,7 +209,7 @@ def from_text(db, text, title=None) -> int | None:
     """Shell and config blocks from a pasted chat answer. The sentence before a block is its reason."""
     if len(text) > MAX_TEXT:
         return None
-    steps = []
+    steps: list[tuple[str, str, str | None, str | None]] = []
     for m in FENCE.finditer(text):
         lang, body = m[1].lower(), m[2]
         before = [x.strip(" :#*") for x in text[:m.start()].splitlines() if x.strip()]
@@ -229,7 +229,7 @@ def from_text(db, text, title=None) -> int | None:
     sid = db.execute("INSERT INTO setups(source,session,title,created_at,updated_at) VALUES('paste',?,?,?,?)",
                      (f"paste-{now}", title, now, now)).lastrowid
     for kind, body, path, why in steps:
-        _add_step(db, sid, kind, _mask(path, body) if kind == "file" else redact(body), path=path,
+        _add_step(db, sid, kind, _mask(path or "", body) if kind == "file" else redact(body), path=path,
                   why=redact(why) if why else None)
     db.commit()
     return sid

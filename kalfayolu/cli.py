@@ -88,7 +88,7 @@ def cmd_add(db, a):
                     raise KalfaYoluError(f"{src}: " + t("too large (max 1 MB)", "çok büyük (en fazla 1 MB)"))
                 text = p.read_text("utf-8")
             except (OSError, UnicodeDecodeError) as e:
-                raise KalfaYoluError(f"{src}: {e}")
+                raise KalfaYoluError(f"{src}: {e}") from e
             origin = a.name or str(p.resolve())
         names += engine.capture_text(db, text, origin)
         sid = setups.from_text(db, text, a.name)
@@ -309,7 +309,7 @@ def review(db, row, st):
             print(f"    {j}. {o}")
         ok = setups.grade(q, ask(t("  Answer: ", "  Cevap: ")))
         right += ok
-        print(("  ✔" if ok else "  ✘ " + t("Correct: ", "Doğrusu: ") + q["answer"]))
+        print("  ✔" if ok else "  ✘ " + t("Correct: ", "Doğrusu: ") + q["answer"])
         if not ok and q.get("step") is not None and st[q["step"]]["why"] and q["type"] != "why":
             print(t("  Reason: ", "  Nedeni: ") + st[q["step"]]["why"])
     outcome, due = setups.record(db, row["id"], len(qs), right, conf)
@@ -348,7 +348,7 @@ def cmd_install(db, a):
                     "updated": t("updated (user scope)", "güncellendi (kullanıcı düzeyi)"),
                     "unchanged": t("already registered", "zaten kayıtlı")}[r])
     except install.InstallError as e:
-        raise KalfaYoluError(str(e))
+        raise KalfaYoluError(str(e)) from e
     if not dry:
         print(t("\nStart a new Claude Code session (or open /hooks once) for it to take effect.",
                 "\nEtkinleşmesi için yeni bir Claude Code oturumu başlat (ya da /hooks menüsünü bir kez aç)."))
@@ -359,7 +359,7 @@ def cmd_uninstall(db, a):
         hook = install.remove_hook(a.dry_run)
         server = install.remove_mcp(a.dry_run)
     except install.InstallError as e:
-        raise KalfaYoluError(str(e))
+        raise KalfaYoluError(str(e)) from e
     print(t("Hook: ", "Hook: ") + (t("removed", "kaldırıldı") if hook else t("not found", "bulunamadı")))
     print(t("MCP server: ", "MCP sunucusu: ") + (t("removed", "kaldırıldı") if server else t("not found", "bulunamadı")))
     if a.purge and not a.dry_run:
@@ -370,7 +370,7 @@ def cmd_uninstall(db, a):
             try:
                 install.purge()
             except install.InstallError as e:
-                raise KalfaYoluError(str(e))
+                raise KalfaYoluError(str(e)) from e
             print(t("Data deleted.", "Veriler silindi."))
 
 

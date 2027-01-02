@@ -55,7 +55,7 @@ def _load(path: Path) -> dict:
     try:
         data = json.loads(path.read_text("utf-8") or "{}")
     except (ValueError, UnicodeDecodeError) as e:
-        raise InstallError(f"{path} is not valid JSON ({e}); fix it first, nothing was changed")
+        raise InstallError(f"{path} is not valid JSON ({e}); fix it first, nothing was changed") from e
     if not isinstance(data, dict):
         raise InstallError(f"{path} does not hold a JSON object; nothing was changed")
     return data
@@ -89,7 +89,9 @@ def set_hook(exe: str, dry_run=False) -> str:
     """Adds or updates the PostToolUse hook. -> "added", "updated" or "unchanged"."""
     path = settings_path()
     data = _load(path)
-    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
     before = hooks.get("PostToolUse")
     groups = _without_ours(before)
     had_ours = groups != (before if isinstance(before, list) else [])
@@ -188,4 +190,4 @@ def purge():
         shutil.rmtree(home)
     except OSError as e:  # e.g. Windows won't delete a file another process has open
         raise InstallError(f"couldn't delete everything in {home} ({e.strerror or e}). If Kalfa Yolu is still "
-                           "running somewhere (an open MCP client, a terminal), close it and run this again.")
+                           "running somewhere (an open MCP client, a terminal), close it and run this again.") from e

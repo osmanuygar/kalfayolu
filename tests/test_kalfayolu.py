@@ -1,11 +1,15 @@
-import ast, json, os, subprocess, sys, time
+import ast
+import json
+import os
+import random
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
-import random
-
-from kalfayolu import engine, labs, mcp, mutate, setups, store
+from kalfayolu import engine, labs, mutate, setups, store
 
 CODE = '''"""Fiyat."""
 
@@ -59,7 +63,7 @@ def test_mutants_are_single_valid_changes():
 def test_mutation_with_turkish_chars():
     raw = 'def f(a, b):\n    x = "ığüşöç"; ok = "ş" != a and b < 3\n    y = 1\n    return ok\n'.encode()
     ms = mutate.mutants(raw, "f")
-    assert any('b <= 3'.encode() in m.source for m in ms)
+    assert any(b'b <= 3' in m.source for m in ms)
     assert any('"ş" == a'.encode() in m.source for m in ms)
 
 
@@ -199,6 +203,7 @@ def test_hook_captures_only_edited_functions(env, tmp_path):
 
 def test_cli_hook_is_silent(env, monkeypatch, capsys):
     import io
+
     from kalfayolu import cli
     monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
     assert cli.main(["hook"]) == 0
@@ -556,6 +561,7 @@ def test_terminal_escapes_are_removed(capsys):
 
 def test_output_never_crashes_on_a_non_utf8_console(monkeypatch, capsys):
     import io
+
     from kalfayolu import cli
     raw = io.BytesIO()
     monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
@@ -703,7 +709,9 @@ def test_labs(env):
 
 def test_mcp_with_official_client(env):
     pytest.importorskip("mcp")
-    import asyncio, os
+    import asyncio
+    import os
+
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     db, _ = env

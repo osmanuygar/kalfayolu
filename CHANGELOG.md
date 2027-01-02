@@ -11,6 +11,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - `kalfayolu uninstall` (with `--purge` to delete data) and `kalfayolu clean` (leftover exercise folders and
   the 0.1 database backup).
 
+### Changed
+- CI runs ruff and mypy; the code now passes both. Errors raised while handling another error keep
+  their cause (`raise ... from`).
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

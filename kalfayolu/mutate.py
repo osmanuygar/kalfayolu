@@ -53,7 +53,7 @@ class _Src:
         self.starts = [0]
         for line in raw.splitlines(keepends=True):
             self.starts.append(self.starts[-1] + len(line))
-        
+
     def pos(self, line: int, col: int) -> int:
         return self.starts[line - 1] + col
 
@@ -67,9 +67,9 @@ class _Src:
         return self.raw[:a] + new + self.raw[b:]
 
 
-def functions(raw: bytes) -> dict[str, ast.AST]:
+def functions(raw: bytes) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
     """qualname -> function node (nested functions excluded)."""
-    out: dict[str, ast.AST] = {}
+    out: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
 
     def walk(body, prefix):
         for n in body:
@@ -147,8 +147,8 @@ def mutants(raw: bytes, qualname: str) -> list[Mutant]:
         elif isinstance(n, ast.BoolOp):
             pat, new = ((rb"\band\b", b"or") if isinstance(n.op, ast.And)
                         else (rb"\bor\b", b"and"))
-            for l, r in zip(n.values, n.values[1:]):
-                between(l, r, pat, new, "logic", type(n.op).__name__)
+            for x, y in zip(n.values, n.values[1:]):
+                between(x, y, pat, new, "logic", type(n.op).__name__)
         elif isinstance(n, ast.BinOp) and type(n.op) in BINARY:
             pat, new = BINARY[type(n.op)]
             between(n.left, n.right, pat, new, "arithmetic", type(n.op).__name__)
@@ -157,9 +157,9 @@ def mutants(raw: bytes, qualname: str) -> list[Mutant]:
             between(n.target, n.value, pat, new, "arithmetic", "AugAssign")
         elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
             add(src.replace(src.start(n), src.start(n.operand), b""), "logic", n.lineno, "Not")
-        elif isinstance(n, ast.Constant) and type(n.value) in (int, bool):
-            new = str(not n.value if type(n.value) is bool else n.value + 1).encode()
-            skill = "logic" if type(n.value) is bool else "boundary"
+        elif isinstance(n, ast.Constant) and isinstance(n.value, int):  # bool is an int too
+            new = str(not n.value if isinstance(n.value, bool) else n.value + 1).encode()
+            skill = "logic" if isinstance(n.value, bool) else "boundary"
             add(src.replace(src.start(n), src.end(n), new), skill, n.lineno, "Constant")
         elif isinstance(n, (ast.Break, ast.Continue)):
             new = b"continue" if isinstance(n, ast.Break) else b"break"
@@ -177,7 +177,7 @@ def blank(raw: bytes, qualname: str) -> Mutant | None:
     if ast.get_docstring(fn, clean=False) is not None:
         body = body[1:]
     if (not body or body[0].lineno == fn.lineno
-            or body[-1].end_lineno - body[0].lineno >= MAX_BLANK_LINES):
+            or (body[-1].end_lineno or 0) - body[0].lineno >= MAX_BLANK_LINES):
         return None
     first = body[0]
     a, b = src.start(first), src.end(body[-1])

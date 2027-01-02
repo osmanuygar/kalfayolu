@@ -16,7 +16,8 @@ INSTRUCTIONS = """Kalfa Yolu gives the user AI-free practice so their skills don
 - When you finish installing or configuring something for the user (a server, a database, a toolchain, a
   deployment), offer once to record it with kalfayolu_capture_setup so they can learn it. Use the real commands
   and files you used, a short reason for each step and a common mistake; leave out secrets.
-- If the user asks about an open Kalfa Yolu exercise, do NOT solve it, write code for it, or read files in the exercise folder. Ask at most one guiding question and suggest 'kalfayolu hint' in the terminal.
+- If the user asks about an open Kalfa Yolu exercise, do NOT solve it, write code for it, or read files in the
+  exercise folder. Ask at most one guiding question and suggest 'kalfayolu hint' in the terminal.
 - Don't interrupt daily work for practice. When the user finishes a large task and reviews are due, mention it once, in one sentence.
 - If you solved a real incident together, offer to turn it into a lab with kalfayolu_add_lab. Don't add it until the user agrees.
 - Skill results are personal. Don't write them anywhere else unless the user asks."""

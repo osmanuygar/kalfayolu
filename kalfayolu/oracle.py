@@ -219,9 +219,9 @@ def candidates(raw: bytes, func: str, examples=()) -> list[str]:
             combos.add(repr(tuple(rnd.choice(p) for p in pools)))
             if len(combos) >= 200:
                 break
-    combos = sorted(combos)
-    rnd.shuffle(combos)
-    return out + [c for c in combos if c not in out]
+    picked = sorted(combos)
+    rnd.shuffle(picked)
+    return out + [c for c in picked if c not in out]
 
 
 def _literal(node):
@@ -255,7 +255,7 @@ def sandbox_mode() -> str:
     return mode if mode in ("auto", "required", "off") else "auto"
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _prefixes(py: str) -> tuple[str, ...]:
     """Folders Python needs: its install, the virtualenv and their real paths."""
     found = {str(Path(py).parent.parent), str(Path(os.path.realpath(py)).parent.parent)}
@@ -316,7 +316,7 @@ def _linux_args(py: str, work: Path) -> list[str]:
     return args + ["--ro-bind", w, w, "--remount-ro", "/tmp", "--remount-ro", "/", "--chdir", w]
 
 
-def _wrap(argv: list[str], work: Path, kind: str) -> list[str]:
+def _wrap(argv: list[str], work: Path, kind: str | None) -> list[str]:
     if kind == "sandbox-exec":
         return ["/usr/bin/sandbox-exec", "-p", _mac_profile(argv[0], work)] + argv
     if kind == "bwrap":
@@ -324,7 +324,7 @@ def _wrap(argv: list[str], work: Path, kind: str) -> list[str]:
     return argv
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _probe(kind: str, py: str) -> bool:
     """The sandbox must start Python and must stop it reading a private file."""
     with tempfile.TemporaryDirectory(prefix="kalfayolu-") as tmp, \
@@ -332,7 +332,7 @@ def _probe(kind: str, py: str) -> bool:
         work, secret = Path(tmp), Path(other) / "secret.txt"
         secret.write_text("secret", "utf-8")
         (work / "probe.py").write_text(
-            "try:\n    open(%r).read()\n    print('leak')\nexcept OSError:\n    print('ok')\n" % str(secret), "utf-8")
+            f"try:\n    open({str(secret)!r}).read()\n    print('leak')\nexcept OSError:\n    print('ok')\n", "utf-8")
         try:
             p = subprocess.run(_wrap([py, "-s", "-B", str(work / "probe.py")], work, kind), capture_output=True,
                                text=True, timeout=30, env=_env(), stdin=subprocess.DEVNULL, cwd=work)
@@ -392,9 +392,9 @@ def run(raw: bytes, func: str, inputs: list[str]) -> list:
                                cwd=d, env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=RUN_TIMEOUT)
         except subprocess.TimeoutExpired:
-            raise OracleError("timeout")
+            raise OracleError("timeout") from None
         except OSError as e:
-            raise OracleError(str(e))
+            raise OracleError(str(e)) from e
     text = p.stdout[-5_000_000:].decode("utf-8", "replace")
     marker = text.rfind("@@KALFAYOLU@@")
     if marker < 0:
@@ -402,7 +402,7 @@ def run(raw: bytes, func: str, inputs: list[str]) -> list:
     try:
         res = json.loads(text[marker + len("@@KALFAYOLU@@"):])
     except ValueError:
-        raise OracleError("bad result")
+        raise OracleError("bad result") from None
     if isinstance(res, dict):
         raise OracleError(str(res.get("fatal")))
     if not isinstance(res, list) or len(res) != len(inputs):
